@@ -119,11 +119,38 @@ struct DuplicatesView: View {
         catch { status = error.localizedDescription }
     }
 
+    private func resetScan() {
+        guard loaded, !running else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Clear previous duplicate scan?"
+        alert.informativeText = "Clear the saved results only and keep VDF's fingerprint cache, or reset both to start a fresh scan. This does not delete media, change your source selections or touch the separate VDF desktop app's database."
+        alert.addButton(withTitle: "Clear results")
+        alert.addButton(withTitle: "Clear results and cache")
+        alert.addButton(withTitle: "Cancel")
+        let response = alert.runModal()
+        guard response == .alertFirstButtonReturn || response == .alertSecondButtonReturn else { return }
+        let includeCache = response == .alertSecondButtonReturn
+        do {
+            try VDFResults.reset(includeCache: includeCache)
+            groups = []
+            selection = nil
+            search = ""
+            engineLog = ""
+            status = includeCache ? "Results and MIND's VDF cache cleared. Next scan starts fresh." : "Previous results cleared. Engine cache retained."
+        } catch {
+            status = "Could not clear previous scan: " + error.localizedDescription
+        }
+    }
+
     var body: some View {
         NavigationSplitView {
             VStack(alignment: .leading, spacing: 8) {
                 TextField("Filter candidate paths", text: $search)
                 Text("\(groups.count.formatted()) duplicate groups").font(.caption).foregroundStyle(.secondary)
+                Button("Reset scan…", action: resetScan)
+                    .disabled(running || !loaded)
+                    .help("Clear saved results, or clear both results and the engine cache")
                 List(selection: $selection) {
                     ForEach(visible) { group in
                         VStack(alignment: .leading, spacing: 3) {

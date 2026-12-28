@@ -2,6 +2,12 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.6.1 — Catalog build fix and scan reset
+
+- Split movie catalog rows into small SwiftUI views with precomputed labels to fix the Swift compiler's type-check timeout. Declare the value-only scan-progress snapshot Sendable.
+- **Movies → Reset index…** offers “Back up and reset” (copies the existing catalog to a uniquely named `movies-backup-*.json` in MIND's Application Support folder) or “Delete index” (no new backup). Reset removes all indexed records and attached ratings and curation tags from the active catalog, not the original media. To restore a backup, quit MIND and copy the saved backup over `~/Library/Application Support/MIND/movies.json`.
+- **Duplicates → Reset scan…** clears the last results, or clears results and MIND's private VDF fingerprint cache for a fresh scan. The separately installed VDF desktop database, storage profiles and media are unaffected. Reset actions are disabled during active scans in the corresponding view.
+
 ## v0.6.0 — VDF engine integration and catalog browsing
 
 - **Duplicates** calls the separately installed upstream Video Duplicate Finder CLI for classic, perceptual, AI and audio-fingerprint matching. Choose sources, review candidate groups and reveal originals in Finder; import/export VDF JSON. Install the upstream CLI and FFmpeg separately. This is an engine integration, not the complete VDF desktop UI or a replacement for all VDF features.

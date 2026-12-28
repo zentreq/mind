@@ -56,35 +56,41 @@ struct MoviesView: View {
         }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: version.path)])
     }
-    private func catalogRow(_ film: Film) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(film.catalogTitle).fontWeight(.medium).lineLimit(1)
-                Text(film.formatsLabel + " · " + ByteCountFormatter.string(fromByteCount: film.combinedBytes, countStyle: .decimal))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                Text(film.kind.rawValue + " · " + String(film.versions.count) + " files" + (film.year.map { " · " + String($0) } ?? ""))
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+    private func resetIndex() {
+        guard loaded, !busy else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Reset the movie index?"
+        alert.informativeText = "This clears every indexed location, confirmed identity, rating and curation tag from the current catalog. It never removes your media files or changes storage settings. You can save the current catalog as a local backup first."
+        alert.addButton(withTitle: "Back up and reset")
+        alert.addButton(withTitle: "Delete index")
+        alert.addButton(withTitle: "Cancel")
+        let response = alert.runModal()
+        guard response == .alertFirstButtonReturn || response == .alertSecondButtonReturn else { return }
+        do {
+            let backup = try MovieLibrary.resetIndex(makeBackup: response == .alertFirstButtonReturn)
+            library = MovieLibrary()
+            selected = nil
+            loadFailed = false
+            scanSummaries = []
+            scanFinished = 0
+            scanTotal = 0
+            scanCurrent = MovieScanProgressDisplay()
+            search = ""
+            kindFilter = nil
+            formatFilter = nil
+            sourceFilter = nil
+            culturalOnly = false
+            if let backup {
+                status = "Index reset. Backup saved: " + backup.path
+            } else {
+                status = "Index reset. Select drives or folders to scan again."
             }
-            Spacer(minLength: 4)
-            if let version = film.versions.first, film.versions.count == 1 {
-                Button { reveal(version) } label: { Image(systemName: "folder") }
-                    .buttonStyle(.borderless).help("Reveal original in Finder")
-            } else if !film.versions.isEmpty {
-                Menu {
-                    ForEach(film.versions) { version in
-                        Button(version.path) { reveal(version) }
-                    }
-                } label: { Image(systemName: "folder") }
-                .menuStyle(.borderlessButton).fixedSize().help("Reveal a specific version in Finder")
-            }
+        } catch {
+            status = "Index reset failed: " + error.localizedDescription
         }
-        .contextMenu {
-            ForEach(film.versions) { version in
-                Button("Reveal " + version.path + " in Finder") { reveal(version) }
-            }
-        }
-        .tag(film.id)
     }
+
     @discardableResult
     private func persist(_ next: MovieLibrary) -> Bool {
         guard !loadFailed else { return false }
@@ -269,11 +275,17 @@ struct MoviesView: View {
                 List(selection: $selected) {
                     ForEach(sections) { section in
                         Section(section.id + " · " + String(section.films.count)) {
-                            ForEach(section.films) { film in catalogRow(film) }
+                            ForEach(section.films) { film in
+                                MovieCatalogRow(film: film, reveal: reveal)
+                                    .tag(film.id)
+                            }
                         }
                     }
                 }
                 Text("\(filtered.count) groups · \(filtered.reduce(0) { $0 + $1.versions.count }) files shown").font(.caption).foregroundStyle(.secondary)
+                Button("Reset index…", action: resetIndex)
+                    .disabled(busy || !loaded)
+                    .help("Clear MIND's local movie index, not the original media")
             }.padding(10).navigationSplitViewColumnWidth(min: 260, ideal: 310)
         } detail: {
             VStack(alignment: .leading, spacing: 8) {
@@ -554,6 +566,78 @@ struct FilmEditor: View {
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(5)
                 }
             }.padding(.trailing, 8)
+        }
+    }
+}
+
+
+private struct MovieCatalogRow: View {
+    let film: Film
+    let reveal: (MediaVersion) -> Void
+
+    private var formatSummary: String {
+        let size = ByteCountFormatter.string(fromByteCount: film.combinedBytes, countStyle: .decimal)
+        return film.formatsLabel + " · " + size
+    }
+
+    private var kindSummary: String {
+        var summary = "\(film.kind.rawValue) · \(film.versions.count) files"
+        if let year = film.year { summary += " · \(year)" }
+        return summary
+    }
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(film.catalogTitle).fontWeight(.medium).lineLimit(1)
+                Text(formatSummary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(kindSummary).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            MovieCatalogRevealButton(versions: film.versions, reveal: reveal)
+        }
+        .contextMenu {
+            MovieCatalogRevealItems(versions: film.versions, reveal: reveal)
+        }
+    }
+}
+
+private struct MovieCatalogRevealItems: View {
+    let versions: [MediaVersion]
+    let reveal: (MediaVersion) -> Void
+
+    var body: some View {
+        ForEach(versions) { version in
+            Button(action: { reveal(version) }) {
+                Text("Reveal " + version.path + " in Finder")
+            }
+        }
+    }
+}
+
+private struct MovieCatalogRevealButton: View {
+    let versions: [MediaVersion]
+    let reveal: (MediaVersion) -> Void
+
+    @ViewBuilder
+    var body: some View {
+        if let version = versions.first {
+            if versions.count == 1 {
+                Button(action: { reveal(version) }) {
+                    Image(systemName: "folder")
+                }
+                .buttonStyle(.borderless)
+                .help("Reveal original in Finder")
+            } else {
+                Menu {
+                    MovieCatalogRevealItems(versions: versions, reveal: reveal)
+                } label: {
+                    Image(systemName: "folder")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Reveal a specific version in Finder")
+            }
         }
     }
 }

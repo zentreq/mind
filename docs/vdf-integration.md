@@ -39,7 +39,7 @@ stop via SIGINT, JSON import/export and path-specific Finder reveal are exposed.
 MIND uses a separate VDF database directory under
 `~/Library/Application Support/MIND/VDF/engine-db`. It does not import or alter
 the desktop VDF database. The last valid JSON result is saved separately.
-If a scan fails or is stopped, that previous report remains available.
+If a scan fails or is stopped, that previous report remains available. **Reset scan…** clears the saved report; choose **Clear results and cache** to remove MIND's private engine database too. Stop active scans first. This cannot remove original media or the VDF desktop app's database.
 VDF's own database may be checkpointed; restart behavior depends on upstream.
 
 The VDF desktop app is accessible via **Open VDF desktop**. Advanced VDF GUI

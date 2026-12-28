@@ -306,13 +306,26 @@ public struct MovieLibrary: Codable, Equatable {
         guard FileManager.default.fileExists(atPath: url.path) else { return MovieLibrary() }
         return try JSONDecoder().decode(MovieLibrary.self, from: Data(contentsOf: url))
     }
+    /// Replaces only the local catalog with an empty index. A requested backup
+    /// preserves the original bytes, including an unreadable or older catalog.
+    @discardableResult
+    public static func resetIndex(makeBackup: Bool, at url: URL = defaultURL) throws -> URL? {
+        var backup: URL?
+        if makeBackup && FileManager.default.fileExists(atPath: url.path) {
+            let target = url.deletingLastPathComponent().appendingPathComponent("movies-backup-" + UUID().uuidString + ".json")
+            try FileManager.default.copyItem(at: url, to: target)
+            backup = target
+        }
+        try MovieLibrary().save(to: url)
+        return backup
+    }
     public func save(to url: URL = defaultURL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(self).write(to: url, options: .atomic)
     }
 }
 
-public struct MovieScanProgress: Equatable {
+public struct MovieScanProgress: Equatable, Sendable {
     public let visited: Int
     public let videos: Int
     public let unreadable: Int

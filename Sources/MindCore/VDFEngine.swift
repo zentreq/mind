@@ -95,6 +95,20 @@ public enum VDFResults {
         MovieLibrary.defaultURL.deletingLastPathComponent().appendingPathComponent("VDF", isDirectory: true)
     }
     public static var report: URL { directory.appendingPathComponent("results.json") }
+    public static var database: URL { directory.appendingPathComponent("engine-db", isDirectory: true) }
+
+    /// Remove only MIND's saved report and, optionally, its private engine DB.
+    /// No candidate paths from scan results are read or deleted.
+    public static func reset(includeCache: Bool, in folder: URL = directory) throws {
+        let manager = FileManager.default
+        if includeCache {
+            let db = folder.appendingPathComponent("engine-db", isDirectory: true)
+            if manager.fileExists(atPath: db.path) { try manager.removeItem(at: db) }
+        }
+        let results = folder.appendingPathComponent("results.json")
+        if manager.fileExists(atPath: results.path) { try manager.removeItem(at: results) }
+    }
+
     public static func parse(_ data: Data) throws -> [VDFDuplicateGroup] {
         guard data.count <= 100_000_000 else { throw MovieError.invalid("VDF report exceeds 100 MB.") }
         let groups: [VDFDuplicateGroup]
@@ -165,7 +179,7 @@ public enum VDFEngine {
         guard validExecutable(executable) else { throw MovieError.invalid("Choose an executable vdf-cli from the official VDF release.") }
         for source in sources { try source.validateMountedRoot() }
         let folder = VDFResults.directory
-        let db = folder.appendingPathComponent("engine-db", isDirectory: true)
+        let db = VDFResults.database
         try FileManager.default.createDirectory(at: db, withIntermediateDirectories: true)
         let temporary = folder.appendingPathComponent("run-" + UUID().uuidString + ".json")
         defer { try? FileManager.default.removeItem(at: temporary); control.finish() }
