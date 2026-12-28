@@ -45,10 +45,59 @@ public enum CurationKind: String, Codable, CaseIterable, Identifiable {
     case fbw = "FBW · Prädikat wertvoll"
     case fbwSpecial = "FBW · Prädikat besonders wertvoll"
     case registry = "National Film Registry"
+    case criterion = "Criterion Collection"
+    case bfiCritics = "Sight & Sound · Critics’ poll"
+    case bfiDirectors = "Sight & Sound · Directors’ poll"
+    case academyWinner = "Academy Awards · Winner"
+    case academyNomination = "Academy Awards · Nomination"
+    case academyCinematography = "Academy Awards · Cinematography"
+    case cannesPalme = "Cannes · Palme d’Or"
+    case cannesAward = "Cannes · Other award"
+    case veniceGoldenLion = "Venice · Golden Lion"
+    case veniceAward = "Venice · Other award"
+    case berlinGoldenBear = "Berlinale · Golden Bear"
+    case berlinAward = "Berlinale · Other award"
     public var id: String { rawValue }
     public var officialDomain: String? {
-        switch self { case .fbw, .fbwSpecial: return "fbw-filmbewertung.com"; case .registry: return "loc.gov"; default: return nil }
+        switch self {
+        case .fbw, .fbwSpecial: return "fbw-filmbewertung.com"
+        case .registry: return "loc.gov"
+        case .criterion: return "criterion.com"
+        case .bfiCritics, .bfiDirectors: return "bfi.org.uk"
+        case .academyWinner, .academyNomination, .academyCinematography: return "oscars.org"
+        case .cannesPalme, .cannesAward: return "festival-cannes.com"
+        case .veniceGoldenLion, .veniceAward: return "labiennale.org"
+        case .berlinGoldenBear, .berlinAward: return "berlinale.de"
+        default: return nil
+        }
     }
+    public var officialSource: URL? {
+        let address: String
+        switch self {
+        case .fbw, .fbwSpecial: address = "https://www.fbw-filmbewertung.com/"
+        case .registry: address = "https://www.loc.gov/programs/national-film-preservation-board/film-registry/"
+        case .criterion: address = "https://www.criterion.com/shop/browse/list?popular=criterion"
+        case .bfiCritics, .bfiDirectors: address = "https://www.bfi.org.uk/news/revealed-results-2022-sight-sound-greatest-films-all-time-poll"
+        case .academyWinner, .academyNomination, .academyCinematography: address = "https://awardsdatabase.oscars.org/"
+        case .cannesPalme, .cannesAward: address = "https://www.festival-cannes.com/en/retrospective/awards/"
+        case .veniceGoldenLion, .veniceAward: address = "https://www.labiennale.org/en/cinema"
+        case .berlinGoldenBear, .berlinAward: address = "https://www.berlinale.de/en/archive/archive-overview/welcome.html"
+        default: return nil
+        }
+        return URL(string: address)
+    }
+    public var evidenceGuidance: String {
+        switch self {
+        case .criterion: return "Confirm a Criterion Collection release (not just streaming or a film page). Record the edition and spine number if available. This does not identify your local file’s edition."
+        case .bfiCritics, .bfiDirectors: return "Record poll year and position; distinguish the critics’ poll from the directors’ poll."
+        case .academyWinner, .academyNomination, .academyCinematography: return "Record ceremony year, category, winner or nominee, and credited recipient if applicable."
+        case .cannesPalme, .cannesAward, .veniceGoldenLion, .veniceAward, .berlinGoldenBear, .berlinAward: return "Record festival year and exact prize. Selection or competition entry alone is not an award."
+        case .registry: return "Record induction year and the official registry entry."
+        case .fbw, .fbwSpecial: return "Confirm the exact official FBW distinction on the film page."
+        default: return "Explain why this film merits preservation."
+        }
+    }
+
 }
 public struct CurationTag: Codable, Equatable, Identifiable {
     public var id: String { kind.id }
@@ -61,10 +110,11 @@ public struct CurationTag: Codable, Equatable, Identifiable {
         if let domain = kind.officialDomain {
             guard let url, let link = URL(string: url), link.scheme == "https",
                   let host = link.host?.lowercased(), host == domain || host.hasSuffix("." + domain),
-                  !link.path.isEmpty, link.path != "/" else { return nil }
+                  (!link.path.isEmpty && link.path != "/") || (link.query?.isEmpty == false) else { return nil }
         } else if let url, !url.isEmpty {
             guard let link = URL(string: url), link.scheme == "https", link.host != nil else { return nil }
         }
+        if kind == .criterion, let url, let link = URL(string: url), !link.path.hasPrefix("/films/") { return nil }
         self.kind = kind; self.reason = reason; self.url = url; self.recorded = Date()
     }
 }

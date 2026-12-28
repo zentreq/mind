@@ -2,6 +2,16 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.3.0 — Film curation (preview)
+
+- Filter the Movies catalog by specific preservation distinctions, awards, curated collections and personal tags.
+- Added Criterion Collection, the two BFI Sight & Sound polls, Academy Awards (winner, nominee, cinematography), Cannes, Venice and Berlinale prizes alongside FBW and the US National Film Registry.
+- **Find curation leads** optionally sends only a confirmed IMDb ID to Wikidata and returns candidate Criterion film IDs/spine numbers, selected direct film awards, Oscar nominations and registry designations when present. Users verify candidates against official sources; absence of a match is not evidence of absence.
+- **Import curation** locally imports previously reviewed TSV evidence by uniquely matched, confirmed IMDb title ID. Existing tags are preserved.
+- Criterion film identity, release selection and the provenance of the local video edition are distinct. No edition or archive quality is established from curation alone.
+
+See [curation sources and import format](docs/movie-metadata.md).
+
 ## v0.2.0 — Local movie catalog (preview)
 
 The Movies tab adds user-selected read-only folder indexing, provisional movie groups by title/year, on-device persistence, source-linked reception scores, and cultural preservation notes. File groups are candidates only; they do not prove title identity, file equality, or remux equivalence.
@@ -10,7 +20,7 @@ The Movies tab adds user-selected read-only folder indexing, provisional movie g
 - Choose **Import IMDb** and select decompressed `title.basics.tsv` and `title.ratings.tsv` downloaded from [IMDb's official non-commercial datasets](https://developer.imdb.com/non-commercial-datasets/). Review candidate identities before accepting scores. Existing confirmed IMDb IDs refresh on subsequent imports. Initial matching uses primary/original title and year; localized AKA matching is not yet implemented.
 - Rotten Tomatoes critics' and audience scores and Letterboxd ratings are user-entered, source-linked and dated until authorized provider access is available. Do not scrape sources or share imported IMDb data.
 - Add source-backed FBW or National Film Registry distinctions, or your own cultural/historical/artistic tags. Official distinctions are user-confirmed, not independently verified. Tags add preservation priority, never deletion approval.
-- Local index: `~/Library/Application Support/MIND/movies.json`. Catalog updates are atomic; disconnected paths are retained. The app does not upload data. This first file index is JSON, not SQLite, and is not a content hash database.
+- Local index: `~/Library/Application Support/MIND/movies.json`. Catalog updates are atomic; disconnected paths are retained. The local index is not uploaded; optional curation discovery sends the confirmed IMDb ID as described above. This first file index is JSON, not SQLite, and is not a content hash database.
 
 See [movie metadata policy](docs/movie-metadata.md).
 
@@ -49,4 +59,4 @@ The seed catalog contains independently recorded model facts, source URLs and ev
 5. Capacity-aware playback/archival recommendations and backup protection. No file removal without explicitly approved, separately verified operations.
 6. Optional benchmarks (read-only by default; writing only to an approved temporary test file).
 
-This milestone implements inventory, local movie cataloging, rating import/manual entry and curation. Visual duplicate matching, technical remux verification, AI enrichment, benchmarks, automated provider integrations, transfers and deletion review remain planned.
+This milestone implements inventory, local movie cataloging, rating import/manual entry and curation. Visual duplicate matching, technical remux verification, AI enrichment, benchmarks, wider authorized provider integrations, transfers and deletion review remain planned.

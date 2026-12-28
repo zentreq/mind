@@ -11,10 +11,12 @@ struct MoviesView: View {
     @State private var loadFailed = false
     @State private var loaded = false
     @State private var culturalOnly = false
+    @State private var sourceFilter: CurationKind?
 
     private var filtered: [Film] {
         library.films.filter { film in
             (!culturalOnly || !film.tags.isEmpty) &&
+            (sourceFilter.map { kind in film.tags.contains { $0.kind == kind } } ?? true) &&
             (search.isEmpty || film.title.localizedCaseInsensitiveContains(search) || String(film.year ?? 0).contains(search))
         }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
@@ -77,11 +79,39 @@ struct MoviesView: View {
             }
         }
     }
+    private func importCuration() {
+        guard !busy, !loadFailed, !library.films.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = "Import reviewed curation evidence"
+        alert.informativeText = "Only import a TSV you have checked against official sources. Rows match confirmed IMDb IDs, never filenames. Existing tags are not overwritten. No files are changed."
+        alert.addButton(withTitle: "Choose TSV")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn, let url = selectFile("Choose curation evidence TSV") else { return }
+        let current = library.films
+        busy = true; status = "Reading local evidence…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try CurationImport.enrich(current, from: url) }
+            DispatchQueue.main.async {
+                busy = false
+                switch result {
+                case .success(let imported):
+                    var next = library; next.films = imported.films
+                    guard persist(next) else { return }
+                    status = "Added \(imported.added) tags · \(imported.notMatched) unmatched/ambiguous rows · \(imported.alreadyPresent) existing tags kept."
+                case .failure(let error): status = error.localizedDescription
+                }
+            }
+        }
+    }
     var body: some View {
         NavigationSplitView {
             VStack(alignment: .leading, spacing: 10) {
                 TextField("Search films", text: $search).textFieldStyle(.roundedBorder)
                 Toggle("Curated collection", isOn: $culturalOnly).toggleStyle(.checkbox)
+                Picker("Curation", selection: $sourceFilter) {
+                    Text("All sources").tag(nil as CurationKind?)
+                    ForEach(CurationKind.allCases) { kind in Text(kind.rawValue).tag(Optional(kind)) }
+                }
                 List(selection: $selected) {
                     ForEach(filtered) { film in
                         VStack(alignment: .leading, spacing: 3) {
@@ -99,6 +129,7 @@ struct MoviesView: View {
                 HStack {
                     Button(action: scan) { Label("Index folder", systemImage: "folder.badge.plus") }.disabled(busy || loadFailed)
                     Button(action: importIMDb) { Label("Import IMDb", systemImage: "tray.and.arrow.down") }.disabled(busy || loadFailed || library.films.isEmpty)
+                    Button(action: importCuration) { Label("Import curation", systemImage: "list.bullet.rectangle") }.disabled(busy || loadFailed || library.films.isEmpty)
                     Link("IMDb datasets", destination: URL(string: "https://developer.imdb.com/non-commercial-datasets/")!)
                     Spacer()
                     if busy { ProgressView().controlSize(.small) }
@@ -142,11 +173,38 @@ struct FilmEditor: View {
     @State private var evidenceURL = ""
     @State private var notice = ""
     @State private var pendingIdentityReset = false
+    @State private var suggestions: [CurationSuggestion] = []
+    @State private var lookupGeneration = UUID()
+    @State private var lookingUp = false
+    @State private var lookupNotice = ""
 
     init(film: Film, save: @escaping (Film) -> Void) {
         self.film = film; self.save = save
         _title = State(initialValue: film.title)
         _year = State(initialValue: film.year.map(String.init) ?? "")
+    }
+    private func findCuration() {
+        guard !lookingUp, let id = film.imdbID else { return }
+        let generation = UUID()
+        lookupGeneration = generation
+        lookingUp = true; suggestions = []; lookupNotice = ""
+        Task { @MainActor in
+            do {
+                let found = try await CurationLookup.lookup(imdbID: id)
+                guard lookupGeneration == generation else { return }
+                suggestions = found
+                lookupNotice = found.isEmpty ? "No supported Wikidata signals found. Missing data does not mean a film lacks cultural significance." : "Review these community-data leads against primary sources."
+            } catch {
+                guard lookupGeneration == generation else { return }
+                lookupNotice = error.localizedDescription
+            }
+            lookingUp = false
+        }
+    }
+    private func clearCurationLookup() {
+        lookupGeneration = UUID()
+        suggestions = []; lookingUp = false; lookupNotice = ""
+        reason = ""; evidenceURL = ""
     }
     private func applyIdentity(_ clean: String, _ parsed: Int?) {
         var next = film
@@ -155,6 +213,7 @@ struct FilmEditor: View {
             next.imdbID = nil
             next.ratings = []
             next.tags = []
+            clearCurationLookup()
         }
         next.title = clean; next.year = parsed
         save(next)
@@ -242,11 +301,40 @@ struct FilmEditor: View {
                                 Button(role: .destructive) { var next = film; next.tags.removeAll { $0.kind == existing.kind }; save(next) } label: { Image(systemName: "xmark.circle") }.buttonStyle(.borderless)
                             }
                         }
+                        Divider()
+                        HStack {
+                            Button(action: findCuration) { Label("Find curation leads", systemImage: "magnifyingglass") }
+                                .disabled(film.imdbID == nil || lookingUp)
+                            if lookingUp { ProgressView().controlSize(.small) }
+                        }
+                        Text(film.imdbID == nil ? "Confirm the IMDb identity first." : "Optional query to Wikidata sends the confirmed IMDb ID only, not filenames, paths or scores.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if !lookupNotice.isEmpty { Text(lookupNotice).font(.caption).foregroundStyle(.secondary) }
+                        ForEach(suggestions) { suggestion in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(suggestion.kind.rawValue).fontWeight(.medium)
+                                Text(suggestion.detail).font(.caption)
+                                HStack {
+                                    Link("Wikidata lead", destination: suggestion.wikidataURL)
+                                    Link("Check official source", destination: suggestion.officialURL)
+                                    Spacer()
+                                    Button("Review tag") {
+                                        tag = suggestion.kind
+                                        reason = ""; evidenceURL = ""
+                                        notice = "Confirm the primary source; enter the specific award or edition and its evidence URL."
+                                    }
+                                }.font(.caption)
+                            }.padding(6).background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                        }
                         if !film.tags.isEmpty {
                             Label("Archive priority: preserve the best available version; review before cleanup.", systemImage: "archivebox")
                                 .font(.callout).foregroundStyle(.secondary)
                         }
                         Picker("Tag", selection: $tag) { ForEach(CurationKind.allCases) { Text($0.rawValue).tag($0) } }
+                        if let official = tag.officialSource {
+                            Link("Open official source", destination: official)
+                            Text(tag.evidenceGuidance).font(.caption).foregroundStyle(.secondary)
+                        }
                         TextField("Reason / source confirmation", text: $reason)
                         TextField("Evidence URL (required for official distinctions)", text: $evidenceURL)
                         Button("Add curation tag") {
@@ -254,7 +342,7 @@ struct FilmEditor: View {
                             var next = film; next.tags.removeAll { $0.kind == tag }; next.tags.append(value); save(next)
                             reason = ""; evidenceURL = ""; notice = ""
                         }
-                        Text("Official distinctions are user-confirmed and source-linked, not independently verified by MIND. Other tags are personal curation, not awards.").font(.caption).foregroundStyle(.secondary)
+                        Text("Official selections, awards and preservation distinctions are user-confirmed and source-linked. Wikidata leads are not verified tags. Other tags are personal curation, not awards.").font(.caption).foregroundStyle(.secondary)
                     }.padding(5)
                 }
                 if !notice.isEmpty { Text(notice).foregroundStyle(.orange).font(.callout) }
