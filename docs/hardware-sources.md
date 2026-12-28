@@ -10,3 +10,5 @@ Priority: exact manufacturer model datasheet, explicit user confirmation, corrob
 - [WD community model family report](https://community.wd.com/t/5tb-portable-2-5-comparison-specs/281051/4): WD50NDZW report, not a manufacturer confirmation.
 
 No private serial numbers, user paths, or scan inventories are shipped in source. No remote lookup is implemented in this version. Optional future queries should send model IDs only with user permission.
+- [Toshiba MQ04 product overview](https://toshiba.semicon-storage.com/content/dam/toshiba-ss-v3/master/en/storage/product/internal-specialty/cHDD-MQ04AB_product-overview_r2s.pdf): MQ04ABF100 is drive-managed SMR, 5400 RPM.
+- [Seagate CMR and SMR reference](https://www.seagate.com/products/cmr-smr-list/): useful manufacturer reference; do not infer an older SKU from a current family/capacity table.

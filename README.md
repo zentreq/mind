@@ -2,7 +2,19 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
-## v0.1.0 — Storage foundation (preview)
+## v0.2.0 — Local movie catalog (preview)
+
+The Movies tab adds user-selected read-only folder indexing, provisional movie groups by title/year, on-device persistence, source-linked reception scores, and cultural preservation notes. File groups are candidates only; they do not prove title identity, file equality, or remux equivalence.
+
+- Choose **Index folder** to record video file paths and sizes without reading movie content.
+- Choose **Import IMDb** and select decompressed `title.basics.tsv` and `title.ratings.tsv` downloaded from [IMDb's official non-commercial datasets](https://developer.imdb.com/non-commercial-datasets/). Review candidate identities before accepting scores. Existing confirmed IMDb IDs refresh on subsequent imports. Initial matching uses primary/original title and year; localized AKA matching is not yet implemented.
+- Rotten Tomatoes critics' and audience scores and Letterboxd ratings are user-entered, source-linked and dated until authorized provider access is available. Do not scrape sources or share imported IMDb data.
+- Add source-backed FBW or National Film Registry distinctions, or your own cultural/historical/artistic tags. Official distinctions are user-confirmed, not independently verified. Tags add preservation priority, never deletion approval.
+- Local index: `~/Library/Application Support/MIND/movies.json`. Catalog updates are atomic; disconnected paths are retained. The app does not upload data. This first file index is JSON, not SQLite, and is not a content hash database.
+
+See [movie metadata policy](docs/movie-metadata.md).
+
+## v0.1.0 — Storage foundation
 
 - Discover mounted external volumes and network shares and list otherwise unmapped external physical disks.
 - Resolve APFS logical volumes to physical stores when macOS exposes the mapping.
@@ -31,10 +43,10 @@ The seed catalog contains independently recorded model facts, source URLs and ev
 ## Roadmap
 
 1. Confirm real macOS discovery on diverse local devices, expand catalog and add user-confirmed hardware overrides.
-2. Persistent SQLite volume and file inventory; remember disconnected volumes; opt-in folder selection and safe scan resumption.
+2. Migrate the initial local JSON catalog to SQLite; track physical-volume identities and disconnected sources, improve title matching, and add incremental scan resumption.
 3. Integrate Video Duplicate Finder CLI as an optional external tool with JSON import; verify version compatibility. Do not copy its AGPL code into this app without a licensing decision.
 4. FFprobe/stream comparison to distinguish equivalent remuxes, encodes, HDR/audio/subtitle/chapter differences and alternate cuts. A visual match alone is never deletion evidence.
 5. Capacity-aware playback/archival recommendations and backup protection. No file removal without explicitly approved, separately verified operations.
 6. Optional benchmarks (read-only by default; writing only to an approved temporary test file).
 
-This milestone is intentionally limited to inventory and role recommendations. Duplicate analysis, benchmarks, offline catalog, transfers, and deletion review are planned, not implemented.
+This milestone implements inventory, local movie cataloging, rating import/manual entry and curation. Visual duplicate matching, technical remux verification, AI enrichment, benchmarks, automated provider integrations, transfers and deletion review remain planned.

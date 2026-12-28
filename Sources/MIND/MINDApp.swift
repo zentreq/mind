@@ -4,7 +4,12 @@ import MindCore
 @main
 struct MINDApp: App {
     var body: some Scene {
-        WindowGroup("MIND — Media Index") { InventoryView() }
+        WindowGroup("MIND — Media Index") {
+            TabView {
+                InventoryView().tabItem { Label("Storage", systemImage: "externaldrive") }
+                MoviesView().tabItem { Label("Movies", systemImage: "film") }
+            }
+        }
             .defaultSize(width: 1080, height: 680)
     }
 }

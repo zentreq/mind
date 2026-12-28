@@ -34,7 +34,7 @@ public struct HardwareSpec: Codable, Equatable {
 }
 
 public enum HardwareCatalog {
-    public static let version = "2026-12-28.1"
+    public static let version = "2026-12-28.2"
     public static let entries: [HardwareSpec] = [
         .init(model: "WD_BLACK SN770 2TB", aliases: ["WD_BLACK SN770 2TB", "WDS200T3X0E"],
               technology: .nvme, evidence: .manufacturer,
@@ -46,6 +46,9 @@ public enum HardwareCatalog {
         .init(model: "WD50NDZW", aliases: ["WD50NDZW"], technology: .smr, evidence: .community,
               source: "https://community.wd.com/t/5tb-portable-2-5-comparison-specs/281051/4",
               readMBps: nil, writeMBps: nil, rpm: nil, note: "Community model-family report; confirm individual drive before relying on SMR."),
+        .init(model: "Toshiba MQ04ABF100", aliases: ["MQ04ABF100"], technology: .smr, evidence: .manufacturer,
+              source: "https://toshiba.semicon-storage.com/content/dam/toshiba-ss-v3/master/en/storage/product/internal-specialty/cHDD-MQ04AB_product-overview_r2s.pdf",
+              readMBps: nil, writeMBps: nil, rpm: 5400, note: "Manufacturer confirms drive-managed SMR and 5400 RPM for this SKU."),
         .init(model: "WD40EFAX", aliases: ["WD40EFAX"], technology: .smr, evidence: .community,
               source: "https://www.truenas.com/community/resources/list-of-known-smr-drives.141/",
               readMBps: nil, writeMBps: nil, rpm: nil, note: "Listed as device-managed SMR; validate exact SKU."),

@@ -1,0 +1,283 @@
+import Foundation
+
+public enum RatingSource: String, Codable, CaseIterable, Identifiable {
+    case imdb = "IMDb"
+    case rtCritics = "Rotten Tomatoes · critics"
+    case rtAudience = "Rotten Tomatoes · audience"
+    case letterboxd = "Letterboxd"
+    public var id: String { rawValue }
+    public var maximum: Double {
+        switch self { case .imdb: return 10; case .rtCritics, .rtAudience: return 100; case .letterboxd: return 5 }
+    }
+    public func accepts(_ value: Double) -> Bool { value.isFinite && value >= 0 && value <= maximum }
+    public func acceptsURL(_ text: String) -> Bool {
+        guard let url = URL(string: text), url.scheme == "https", let host = url.host?.lowercased() else { return false }
+        let domain: String
+        switch self { case .imdb: domain = "imdb.com"; case .rtCritics, .rtAudience: domain = "rottentomatoes.com"; case .letterboxd: domain = "letterboxd.com" }
+        return host == domain || host.hasSuffix("." + domain)
+    }
+}
+
+public struct FilmRating: Codable, Equatable, Identifiable {
+    public var id: String { source.id }
+    public let source: RatingSource
+    public let value: Double
+    public let votes: Int?
+    public let url: String
+    public let recorded: Date
+    public let provenance: String
+    public init?(source: RatingSource, value: Double, votes: Int? = nil, url: String, provenance: String = "User-entered") {
+        guard source.accepts(value), source.acceptsURL(url), votes.map({ $0 >= 0 }) ?? true else { return nil }
+        self.source = source; self.value = value; self.votes = votes
+        self.url = url; self.provenance = provenance; self.recorded = Date()
+    }
+}
+
+public enum CurationKind: String, Codable, CaseIterable, Identifiable {
+    case history = "Historically significant"
+    case cinematography = "Outstanding cinematography"
+    case filmHistory = "Important in film history"
+    case innovation = "Artistic innovation"
+    case documentary = "Historical documentation"
+    case education = "Educational value"
+    case rare = "Rare edition / restoration"
+    case valuable = "MIND · Cultural value"
+    case fbw = "FBW · Prädikat wertvoll"
+    case fbwSpecial = "FBW · Prädikat besonders wertvoll"
+    case registry = "National Film Registry"
+    public var id: String { rawValue }
+    public var officialDomain: String? {
+        switch self { case .fbw, .fbwSpecial: return "fbw-filmbewertung.com"; case .registry: return "loc.gov"; default: return nil }
+    }
+}
+public struct CurationTag: Codable, Equatable, Identifiable {
+    public var id: String { kind.id }
+    public let kind: CurationKind
+    public let reason: String
+    public let url: String?
+    public let recorded: Date
+    public init?(kind: CurationKind, reason: String, url: String?) {
+        guard !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        if let domain = kind.officialDomain {
+            guard let url, let link = URL(string: url), link.scheme == "https",
+                  let host = link.host?.lowercased(), host == domain || host.hasSuffix("." + domain),
+                  !link.path.isEmpty, link.path != "/" else { return nil }
+        } else if let url, !url.isEmpty {
+            guard let link = URL(string: url), link.scheme == "https", link.host != nil else { return nil }
+        }
+        self.kind = kind; self.reason = reason; self.url = url; self.recorded = Date()
+    }
+}
+
+public struct MediaVersion: Codable, Equatable, Identifiable {
+    public var id: String { path }
+    public let path: String
+    public let bytes: Int64
+    public let modified: Date?
+    public var format: String { URL(fileURLWithPath: path).pathExtension.uppercased() }
+    public init(path: String, bytes: Int64, modified: Date? = nil) {
+        self.path = path; self.bytes = bytes; self.modified = modified
+    }
+}
+public struct FilmMatch: Codable, Equatable, Identifiable {
+    public var id: String { imdbID }
+    public let imdbID: String
+    public let title: String
+    public let year: Int
+    public var rating: FilmRating?
+}
+public struct Film: Codable, Equatable, Identifiable {
+    public let id: UUID
+    public var title: String
+    public var year: Int?
+    public var imdbID: String?
+    public var versions: [MediaVersion]
+    public var ratings: [FilmRating]
+    public var tags: [CurationTag]
+    public var candidates: [FilmMatch]
+    public init(title: String, year: Int?, versions: [MediaVersion]) {
+        self.id = UUID(); self.title = title; self.year = year; self.versions = versions
+        self.ratings = []; self.tags = []; self.candidates = []
+    }
+    public mutating func setRating(_ rating: FilmRating) {
+        ratings.removeAll { $0.source == rating.source }
+        ratings.append(rating)
+    }
+    public mutating func accept(_ match: FilmMatch) {
+        if imdbID != match.imdbID { ratings.removeAll { $0.source == .imdb } }
+        imdbID = match.imdbID
+        if let rating = match.rating { setRating(rating) }
+        candidates = []
+    }
+}
+
+public enum MovieIdentity {
+    public static func normalize(_ title: String) -> String {
+        title.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
+    }
+    public static func key(_ title: String, _ year: Int?) -> String? {
+        guard let year else { return nil }
+        let name = normalize(title)
+        return name.isEmpty ? nil : "\(name)|\(year)"
+    }
+    public static func parse(_ file: String) -> (title: String, year: Int?) {
+        let stem = URL(fileURLWithPath: file).deletingPathExtension().lastPathComponent
+        let regex = try! NSRegularExpression(pattern: "(?<![0-9])(18[89][0-9]|19[0-9]{2}|20[0-9]{2})(?![0-9])")
+        let source = stem as NSString
+        let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".-_(["))
+        for match in regex.matches(in: stem, range: NSRange(location: 0, length: source.length)) {
+            let prefix = source.substring(to: match.range.location).trimmingCharacters(in: trim)
+            guard !prefix.isEmpty, let year = Int(source.substring(with: match.range)), year <= Calendar.current.component(.year, from: Date()) + 1 else { continue }
+            return (prefix.replacingOccurrences(of: ".", with: " ").replacingOccurrences(of: "_", with: " "), year)
+        }
+        return (stem.replacingOccurrences(of: ".", with: " ").replacingOccurrences(of: "_", with: " "), nil)
+    }
+    public static func validIMDbID(_ id: String) -> Bool {
+        id.range(of: "^tt[0-9]{7,}$", options: .regularExpression) != nil
+    }
+}
+
+public struct MovieLibrary: Codable, Equatable {
+    public var films: [Film] = []
+    public init() {}
+    public mutating func merge(_ files: [MediaVersion]) {
+        var pathIndex: [String: (Int, Int)] = [:]
+        var keyIndex: [String: [Int]] = [:]
+        for (i, film) in films.enumerated() {
+            for (j, version) in film.versions.enumerated() { pathIndex[version.path] = (i, j) }
+            if let key = MovieIdentity.key(film.title, film.year) { keyIndex[key, default: []].append(i) }
+        }
+        for file in files {
+            if let (i, j) = pathIndex[file.path] {
+                films[i].versions[j] = file
+                continue
+            }
+            let parsed = MovieIdentity.parse(file.path)
+            let key = MovieIdentity.key(parsed.title, parsed.year)
+            let matches = key.flatMap { keyIndex[$0] } ?? []
+            if matches.count == 1, let i = matches.first {
+                pathIndex[file.path] = (i, films[i].versions.count)
+                films[i].versions.append(file)
+            } else {
+                let i = films.count
+                films.append(Film(title: parsed.title, year: parsed.year, versions: [file]))
+                pathIndex[file.path] = (i, 0)
+                if let key { keyIndex[key, default: []].append(i) }
+            }
+        }
+    }
+    public static var defaultURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/MIND/movies.json")
+    }
+    public static func load(from url: URL = defaultURL) throws -> MovieLibrary {
+        guard FileManager.default.fileExists(atPath: url.path) else { return MovieLibrary() }
+        return try JSONDecoder().decode(MovieLibrary.self, from: Data(contentsOf: url))
+    }
+    public func save(to url: URL = defaultURL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(self).write(to: url, options: .atomic)
+    }
+}
+
+public struct MovieScanResult {
+    public let files: [MediaVersion]
+    public let unreadable: Int
+}
+public enum MovieScanner {
+    public static func scan(folder: URL) throws -> MovieScanResult {
+        let extensions = Set(["mkv", "mp4", "m4v", "mov", "avi", "m2ts", "ts", "webm", "mpg", "mpeg", "wmv"])
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        let folder = folder.standardizedFileURL
+        guard folder.path != "/", !folder.path.hasPrefix("/System/"), folder.path != "/System" else {
+            throw MovieError.invalid("Select a media folder, not the system root.")
+        }
+        var unreadable = 0
+        guard let iterator = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in unreadable += 1; return true }) else {
+            throw MovieError.invalid("Unable to open the selected media folder.")
+        }
+        var results: [MediaVersion] = []
+        for case let url as URL in iterator {
+            guard let values = try? url.resourceValues(forKeys: Set(keys)) else { unreadable += 1; continue }
+            if values.isSymbolicLink == true { iterator.skipDescendants(); continue }
+            guard values.isRegularFile == true, extensions.contains(url.pathExtension.lowercased()), let size = values.fileSize else { continue }
+            results.append(MediaVersion(path: url.standardizedFileURL.path, bytes: Int64(size), modified: values.contentModificationDate))
+        }
+        return MovieScanResult(files: results, unreadable: unreadable)
+    }
+}
+public enum MovieError: LocalizedError {
+    case invalid(String)
+    public var errorDescription: String? { switch self { case .invalid(let message): return message } }
+}
+
+// Read only local, user-supplied IMDb non-commercial TSVs. No web scraping,
+// network calls, database redistribution or automatic identity confirmation.
+public enum IMDbImport {
+    private static func lines(at url: URL, body: (String) throws -> Void) throws {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var tail = Data()
+        while let chunk = try handle.read(upToCount: 65536), !chunk.isEmpty {
+            tail.append(chunk)
+            var start = tail.startIndex
+            for index in tail.indices where tail[index] == 10 {
+                try body(String(decoding: tail[start..<index], as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\r")))
+                start = index + 1
+            }
+            tail = Data(tail[start...])
+        }
+        if !tail.isEmpty { try body(String(decoding: tail, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))) }
+    }
+    public static func enrich(_ films: [Film], basics: URL, ratings: URL) throws -> [Film] {
+        let keys = Set(films.filter { $0.imdbID == nil }.compactMap { MovieIdentity.key($0.title, $0.year) })
+        let years = Set(films.compactMap(\.year))
+        var matches: [String: [FilmMatch]] = [:]
+        var wanted = Set(films.compactMap(\.imdbID).filter(MovieIdentity.validIMDbID))
+        var headerSeen = false
+        try lines(at: basics) { line in
+            let col = line.split(separator: "\t", omittingEmptySubsequences: false)
+            if !headerSeen {
+                guard col.count >= 6, col[0] == "tconst", col[1] == "titleType", col[2] == "primaryTitle", col[3] == "originalTitle", col[5] == "startYear" else { throw MovieError.invalid("Expected IMDb title.basics.tsv (decompressed).") }
+                headerSeen = true; return
+            }
+            guard col.count >= 6, col[1] == "movie" || col[1] == "tvMovie",
+                  let year = Int(col[5]), years.contains(year), MovieIdentity.validIMDbID(String(col[0])) else { return }
+            let candidateKeys = Set([MovieIdentity.key(String(col[2]), year), MovieIdentity.key(String(col[3]), year)].compactMap { $0 }).intersection(keys)
+            guard !candidateKeys.isEmpty else { return }
+            let id = String(col[0])
+            for key in candidateKeys {
+                // Cap at ten potential identities per title; never silently accept one.
+                if (matches[key]?.count ?? 0) < 10 {
+                    matches[key, default: []].append(FilmMatch(imdbID: id, title: String(col[2]), year: year, rating: nil))
+                    wanted.insert(id)
+                }
+            }
+        }
+        guard headerSeen else { throw MovieError.invalid("Empty IMDb basics file.") }
+        var values: [String: FilmRating] = [:]
+        headerSeen = false
+        try lines(at: ratings) { line in
+            let col = line.split(separator: "\t", omittingEmptySubsequences: false)
+            if !headerSeen {
+                guard col.count >= 3, col[0] == "tconst", col[1] == "averageRating", col[2] == "numVotes" else { throw MovieError.invalid("Expected IMDb title.ratings.tsv (decompressed).") }
+                headerSeen = true; return
+            }
+            guard col.count >= 3, wanted.contains(String(col[0])), let rating = Double(col[1]), let votes = Int(col[2]) else { return }
+            let id = String(col[0])
+            values[id] = FilmRating(source: .imdb, value: rating, votes: votes, url: "https://www.imdb.com/title/\(id)/", provenance: "IMDb non-commercial dataset (local import)")
+        }
+        guard headerSeen else { throw MovieError.invalid("Empty IMDb ratings file.") }
+        return films.map { current in
+            var film = current
+            if let id = film.imdbID {
+                if let rating = values[id] { film.setRating(rating) }
+            } else if let key = MovieIdentity.key(film.title, film.year) {
+                film.candidates = (matches[key] ?? []).map { match in
+                    var m = match; m.rating = values[m.imdbID]; return m
+                }
+            }
+            return film
+        }
+    }
+}
