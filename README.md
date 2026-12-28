@@ -2,6 +2,13 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.6.2 — Built-in VDF duplicate engine
+
+- The macOS packaging script downloads the official Native AOT Video Duplicate Finder **v4.2.0** CLI for the selected architecture, verifies the published SHA-256, includes the unchanged executable and its corresponding upstream source, and checks its signature and architecture. No separately installed VDF GUI or .NET SDK is required.
+- The Duplicates tab automatically uses this packaged engine. On first scan MIND stages it in a private versioned folder under Application Support, keeping writable VDF state/optional AI downloads outside the signed app and away from the original desktop VDF database.
+- FFmpeg/FFprobe are detected automatically in standard locations or existing VDF tool folders. If absent, install FFmpeg once (e.g. `brew install ffmpeg`) and click Recheck. The build does not install system packages.
+- Builds need network access to obtain the pinned release and source archive once. The existing catalog, storage profiles and prior MIND VDF result/database locations are unchanged.
+
 ## v0.6.1 — Catalog build fix and scan reset
 
 - Split movie catalog rows into small SwiftUI views with precomputed labels to fix the Swift compiler's type-check timeout. Declare the value-only scan-progress snapshot Sendable.
@@ -99,5 +106,4 @@ The CLI integration exposes existing VDF matching modes, but full desktop VDF fe
 
 MIND is free and open-source software under [AGPL-3.0-or-later](LICENSE).
 See [NOTICE](NOTICE) for upstream attribution and third-party data terms.
-Video Duplicate Finder is installed separately; its source and releases
-remain available from the upstream project.
+The packaged app includes the unmodified VDF v4.2.0 CLI and its corresponding source; its source and releases also remain available from the upstream project.

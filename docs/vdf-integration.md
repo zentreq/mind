@@ -9,21 +9,26 @@ upstream's license, and retains upstream attribution.
 
 ## Setup
 
-1. Download the matching macOS ARM64 CLI package from
-   [VDF releases](https://github.com/0x90d/videoduplicatefinder/releases).
-   Extract the full archive (keep any companion files). Use a release that
-   supports `scan-and-compare`, JSON group output, and the matching flags below.
-   If your browser or macOS security checks block it, verify the upstream
-   release rather than disabling system security.
-2. Install FFmpeg/FFprobe if needed. With an existing Homebrew installation:
-   `brew install ffmpeg`. MIND adds common Homebrew locations to the CLI PATH.
-3. In MIND > Duplicates, click **Choose CLI…** and choose the extracted
-   `vdf-cli` (or `VDF.CLI`) executable. If needed, make the verified file
-   executable with `chmod +x /path/to/vdf-cli`.
-4. Choose mounted drives and NAS shares, or individual folders. Exclude
-   backups unless intentionally scanning them. Pick a mode and start.
-   The first index can be slow. AI modes may download a model/runtime through
-   the VDF CLI itself, after user confirmation.
+Build MIND with `bash scripts/build-macos.sh arm64` (or `x86_64` for Intel).
+The packaging step fetches the fixed [VDF v4.2.0 release](https://github.com/0x90d/videoduplicatefinder/releases/tag/v4.2.0),
+verifies the published SHA-256 for the selected platform, checks the executable
+architecture and signature, and packages it together with its corresponding
+source archive. Only the CLI is packaged; no desktop or .NET installation is needed.
+The build requires an internet connection on first use and caches the downloads.
+
+In MIND > Duplicates, the bundled engine appears automatically. FFmpeg and
+FFprobe are still required; the app detects installed versions in standard
+locations and common existing VDF application tool folders. If they are
+missing and Homebrew is installed, run `brew install ffmpeg` and click Recheck.
+MIND uses the upstream command-line FFmpeg wrapper (not the optional native
+FFmpeg bindings). It does not install or redistribute FFmpeg.
+
+Choose mounted drives/NAS shares or media folders, choose a matching mode and
+scan. AI modes may download a model and runtime through VDF on first use,
+after confirmation. The engine is staged under
+`~/Library/Application Support/MIND/VDF/engine-4.2.0` so its portable-mode
+writable assets never alter the signed app or the VDF desktop installation.
+The fingerprint DB and results remain under the existing MIND VDF directory.
 
 ## Current integration
 
@@ -42,7 +47,7 @@ the desktop VDF database. The last valid JSON result is saved separately.
 If a scan fails or is stopped, that previous report remains available. **Reset scan…** clears the saved report; choose **Clear results and cache** to remove MIND's private engine database too. Stop active scans first. This cannot remove original media or the VDF desktop app's database.
 VDF's own database may be checkpointed; restart behavior depends on upstream.
 
-The VDF desktop app is accessible via **Open VDF desktop**. Advanced VDF GUI
+No separate VDF desktop app is launched or required for scanning. Advanced VDF GUI
 features such as thumbnail review, playback comparison, per-file auto-marking
 and file operations are not ported into MIND yet. The initial integration is
 not fully feature-equivalent to VDF and results are separate from movie
@@ -55,6 +60,4 @@ New catalog groupings and media kind are based on local metadata only until
 additional stream analysis is implemented; classifications can be corrected
 manually. Existing movie records and confirmed ratings are retained.
 
-Upstream CLI compatibility needs verification with the installed release and
-macOS; the CLI may evolve independently. See upstream documentation for full
-features and supported platforms.
+The pinned CLI is checked at packaging for architecture, signature and supported command options. CI additionally runs a synthetic duplicate scan. AI and audio modes and large-library behavior still require live macOS validation. See upstream documentation for full features and supported platforms.

@@ -22,6 +22,7 @@ done
 /usr/bin/iconutil -c icns "$iconset" -o dist/MIND.app/Contents/Resources/MIND.icns
 cp "$bin/MIND" dist/MIND.app/Contents/MacOS/MIND
 cp LICENSE NOTICE dist/MIND.app/Contents/Resources/
+bash scripts/bundle-vdf.sh "$arch" dist/MIND.app
 cat > dist/MIND.app/Contents/Info.plist <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -31,8 +32,8 @@ cat > dist/MIND.app/Contents/Info.plist <<'PLIST'
 <key>CFBundleName</key><string>MIND</string>
 <key>CFBundleIconFile</key><string>MIND.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.6.1</string>
-<key>CFBundleVersion</key><string>8</string>
+<key>CFBundleShortVersionString</key><string>0.6.2</string>
+<key>CFBundleVersion</key><string>9</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSRemovableVolumesUsageDescription</key><string>Inspect connected storage when you refresh the inventory.</string>
 <key>NSNetworkVolumesUsageDescription</key><string>Inspect mounted network shares when you refresh the inventory.</string>

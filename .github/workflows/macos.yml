@@ -18,6 +18,13 @@ jobs:
         run: bash scripts/build-macos.sh arm64
       - name: Verify executable architecture
         run: lipo -verify_arch arm64 dist/MIND.app/Contents/MacOS/MIND
+      - name: Install FFmpeg for the synthetic integration test
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+      - name: Smoke-test the packaged VDF engine
+        run: bash scripts/smoke-test-vdf.sh dist/MIND.app
       - uses: actions/upload-artifact@v4
         with:
           name: MIND-macos-arm64

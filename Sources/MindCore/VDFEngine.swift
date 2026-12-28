@@ -1,7 +1,7 @@
 import Foundation
 
-// MIND's interface to the separately installed upstream Video Duplicate Finder CLI.
-// No upstream code is copied or bundled. See docs/vdf-integration.md.
+// MIND's interface to the bundled, unmodified upstream Video Duplicate Finder CLI.
+// See scripts/bundle-vdf.sh and docs/vdf-integration.md.
 public enum DuplicateProfile: String, CaseIterable, Identifiable {
     case near = "Near duplicates"
     case visual = "Visual & altered"
@@ -166,19 +166,79 @@ public enum VDFEngine {
         guard ["vdf-cli", "VDF.CLI"].contains(URL(fileURLWithPath: path).lastPathComponent) else { return false }
         return FileManager.default.isExecutableFile(atPath: path)
     }
-    public static var discoveredExecutable: String? {
+    public static let bundledVersion = "4.2.0"
+
+    public static var bundledExecutable: String? {
+        guard let folder = Bundle.main.resourceURL else { return nil }
+        let path = folder.appendingPathComponent("VDF-engine/vdf-cli").path
+        return validExecutable(path) ? path : nil
+    }
+
+    /// Keep VDF's portable-mode state and optional AI assets in Application Support,
+    /// not in the signed application or the existing desktop VDF installation.
+    private static let stagingLock = NSLock()
+    public static func stageBundledEngine(from source: URL, in folder: URL = VDFResults.directory) throws -> URL {
+        stagingLock.lock()
+        defer { stagingLock.unlock() }
+        guard validExecutable(source.path) else {
+            throw MovieError.invalid("MIND's bundled VDF engine is missing or not executable. Rebuild the app.")
+        }
+        let manager = FileManager.default
+        let runtime = folder.appendingPathComponent("engine-" + bundledVersion, isDirectory: true)
+        try manager.createDirectory(at: runtime, withIntermediateDirectories: true)
+        let releaseFolder = source.deletingLastPathComponent()
+        let files = try manager.contentsOfDirectory(at: releaseFolder, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
+        for file in files {
+            // The upstream Native AOT executable and its shipped companion files
+            // are regular files. Do not copy debug directories or runtime state.
+            guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
+            let target = runtime.appendingPathComponent(file.lastPathComponent)
+            if manager.fileExists(atPath: target.path) && manager.contentsEqual(atPath: file.path, andPath: target.path) { continue }
+            // Only replace names present in the bundled upstream release.
+            let temporary = runtime.appendingPathComponent(".stage-" + UUID().uuidString)
+            defer { try? manager.removeItem(at: temporary) }
+            try manager.copyItem(at: file, to: temporary)
+            if manager.fileExists(atPath: target.path) { try manager.removeItem(at: target) }
+            try manager.moveItem(at: temporary, to: target)
+        }
+        let executable = runtime.appendingPathComponent(source.lastPathComponent)
+        guard validExecutable(executable.path) else { throw MovieError.invalid("Could not stage MIND's VDF engine.") }
+        return executable
+    }
+
+    /// Finder launches use a minimal PATH. Detect locally installed FFmpeg
+    /// without requiring a separately launched VDF app or altering the system.
+    public static var mediaToolDirectories: [String] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return ["/opt/homebrew/bin/vdf-cli", "/usr/local/bin/vdf-cli",
-                home + "/Downloads/CLI-osx-arm64/vdf-cli",
-                home + "/Downloads/CLI-osx-arm64/VDF.CLI", home + "/Downloads/vdf-cli"].first(where: validExecutable)
+        let known = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin",
+                     "/opt/homebrew/opt/ffmpeg/bin", "/opt/homebrew/opt/ffmpeg@8/bin",
+                     "/Applications/Video Duplicate Finder.app/Contents/MacOS/bin",
+                     "/Applications/Video Duplicate Finder.app/Contents/MacOS",
+                     home + "/Applications/Video Duplicate Finder.app/Contents/MacOS/bin",
+                     home + "/Applications/Video Duplicate Finder.app/Contents/MacOS",
+                     home + "/Downloads/Video Duplicate Finder.app/Contents/MacOS/bin",
+                     home + "/Downloads/Video Duplicate Finder.app/Contents/MacOS",
+                     home + "/bin", home + "/.local/bin", "/usr/bin", "/bin"]
+        let inherited = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+        var seen = Set<String>()
+        return (known + inherited).filter { $0.hasPrefix("/") && seen.insert($0).inserted }
+    }
+
+    public static var mediaToolsAvailable: Bool {
+        let manager = FileManager.default
+        return ["ffmpeg", "ffprobe"].allSatisfy { tool in
+            mediaToolDirectories.contains { manager.isExecutableFile(atPath: URL(fileURLWithPath: $0).appendingPathComponent(tool).path) }
+        }
     }
 
     public static func run(executable: String, sources: [MovieScanSource], excludes: [String],
                            options: VDFOptions, control: VDFRunControl,
                            log: @escaping (String) -> Void) throws -> [VDFDuplicateGroup] {
-        guard validExecutable(executable) else { throw MovieError.invalid("Choose an executable vdf-cli from the official VDF release.") }
+        guard validExecutable(executable) else { throw MovieError.invalid("MIND’s bundled VDF engine is missing. Rebuild the app.") }
+        guard mediaToolsAvailable else { throw MovieError.invalid("FFmpeg/FFprobe are missing. Install FFmpeg (for example: brew install ffmpeg), then recheck.") }
         for source in sources { try source.validateMountedRoot() }
         let folder = VDFResults.directory
+        let runtime = try stageBundledEngine(from: URL(fileURLWithPath: executable), in: folder)
         let db = VDFResults.database
         try FileManager.default.createDirectory(at: db, withIntermediateDirectories: true)
         let temporary = folder.appendingPathComponent("run-" + UUID().uuidString + ".json")
@@ -186,11 +246,11 @@ public enum VDFEngine {
         let args = try options.arguments(includes: sources.map { $0.folder.path }, excludes: excludes, database: db, output: temporary)
         let process = Process()
         let pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: executable)
+        process.executableURL = runtime
         process.arguments = args
         process.currentDirectoryURL = folder
         var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:" + (environment["PATH"] ?? "")
+        environment["PATH"] = mediaToolDirectories.joined(separator: ":")
         process.environment = environment
         process.standardOutput = pipe
         process.standardError = pipe

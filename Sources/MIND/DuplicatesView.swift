@@ -3,8 +3,7 @@ import SwiftUI
 import MindCore
 
 struct DuplicatesView: View {
-    @AppStorage("mind.vdf.cli") private var savedCLI = ""
-    @AppStorage("mind.vdf.gui") private var savedGUI = ""
+    @State private var ffmpegReady = false
     @State private var choices: [MovieScanSource] = []
     @State private var excludedPaths: [String] = []
     @State private var selectedSources: [MovieScanSource] = []
@@ -16,14 +15,14 @@ struct DuplicatesView: View {
     @State private var stopping = false
     @State private var control: VDFRunControl?
     @State private var engineLog = ""
-    @State private var status = "Connect the official VDF CLI or import its JSON report."
+    @State private var status = "Choose drives or folders to scan."
     @State private var groups: [VDFDuplicateGroup] = []
     @State private var selection: String?
     @State private var search = ""
     @State private var loaded = false
 
     private var cli: String? {
-        VDFEngine.validExecutable(savedCLI) ? savedCLI : VDFEngine.discoveredExecutable
+        VDFEngine.bundledExecutable
     }
     private var visible: [VDFDuplicateGroup] {
         groups.filter { group in
@@ -32,29 +31,6 @@ struct DuplicatesView: View {
     }
     private func bytes(_ value: Int64) -> String { ByteCountFormatter.string(fromByteCount: value, countStyle: .decimal) }
 
-    private func selectCLI() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose official VDF CLI executable (vdf-cli)"
-        panel.canChooseFiles = true; panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard VDFEngine.validExecutable(url.path) else { status = "Choose the extracted executable named vdf-cli or VDF.CLI. It must be executable."; return }
-        savedCLI = url.path; status = "VDF CLI selected."
-    }
-    private func openGUI() {
-        if !savedGUI.isEmpty, FileManager.default.fileExists(atPath: savedGUI) {
-            NSWorkspace.shared.open(URL(fileURLWithPath: savedGUI)); return
-        }
-        let paths = ["/Applications/Video Duplicate Finder.app", FileManager.default.homeDirectoryForCurrentUser.path + "/Applications/Video Duplicate Finder.app"]
-        if let path = paths.first(where: { FileManager.default.fileExists(atPath: $0) }) {
-            savedGUI = path; NSWorkspace.shared.open(URL(fileURLWithPath: path)); return
-        }
-        let panel = NSOpenPanel()
-        panel.title = "Locate Video Duplicate Finder.app"
-        panel.canChooseFiles = true; panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url, url.pathExtension == "app" {
-            savedGUI = url.path; NSWorkspace.shared.open(url)
-        }
-    }
     private func chooseDrives() {
         guard !running, !discovering else { return }
         discovering = true
@@ -79,6 +55,11 @@ struct DuplicatesView: View {
     }
     private func scan() {
         guard !running, let executable = cli, !selectedSources.isEmpty else { return }
+        ffmpegReady = VDFEngine.mediaToolsAvailable
+        guard ffmpegReady else {
+            status = "FFmpeg/FFprobe not detected. Install FFmpeg, then recheck."
+            return
+        }
         if options.profile.usesAI {
             let alert = NSAlert()
             alert.messageText = "Enable VDF's local AI matching?"
@@ -143,6 +124,29 @@ struct DuplicatesView: View {
         }
     }
 
+    private var engineAvailability: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if cli != nil {
+                Label("Bundled VDF " + VDFEngine.bundledVersion, systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            } else {
+                Label("Bundled engine missing. Rebuild MIND with scripts/build-macos.sh.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            }
+            HStack {
+                Text(ffmpegReady ? "FFmpeg and FFprobe detected" : "FFmpeg/FFprobe required")
+                    .font(.caption)
+                    .foregroundStyle(ffmpegReady ? Color.secondary : Color.orange)
+                Spacer()
+                Button("Recheck") { ffmpegReady = VDFEngine.mediaToolsAvailable }.disabled(running)
+            }
+            if !ffmpegReady {
+                Text("If not installed, run brew install ffmpeg in Terminal. No separate VDF app is required.")
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+        }
+    }
+
     var body: some View {
         NavigationSplitView {
             VStack(alignment: .leading, spacing: 8) {
@@ -166,17 +170,11 @@ struct DuplicatesView: View {
                     HStack {
                         Text("Content duplicates").font(.title2.bold())
                         Spacer()
-                        Button("Open VDF desktop") { openGUI() }
                         Link("Upstream", destination: URL(string: "https://github.com/0x90d/videoduplicatefinder")!)
                     }
                     GroupBox("Video Duplicate Finder engine") {
                         VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(cli.map { URL(fileURLWithPath: $0).path } ?? "VDF CLI not connected").font(.caption).lineLimit(1)
-                                Spacer()
-                                Button("Choose CLI…") { selectCLI() }.disabled(running)
-                                Link("Get macOS ARM64 CLI", destination: URL(string: "https://github.com/0x90d/videoduplicatefinder/releases")!)
-                            }
+                            engineAvailability
                             HStack {
                                 Button("Choose drives…") { chooseDrives() }.disabled(running || discovering)
                                 Button("Choose folders…") { chooseFolders() }.disabled(running || discovering)
@@ -204,7 +202,7 @@ struct DuplicatesView: View {
                                 Toggle("Include subfolders", isOn: $options.recursive)
                             }.disabled(running)
                             HStack {
-                                Button(action: scan) { Label("Scan and compare", systemImage: "play.fill") }.disabled(running || cli == nil || selectedSources.isEmpty)
+                                Button(action: scan) { Label("Scan and compare", systemImage: "play.fill") }.disabled(running || cli == nil || !ffmpegReady || selectedSources.isEmpty)
                                 if running {
                                     ProgressView().controlSize(.small)
                                     Button(stopping ? "Stopping…" : "Stop") { stopping = true; control?.stop() }.disabled(stopping)
@@ -253,6 +251,7 @@ struct DuplicatesView: View {
             }
         }.task {
             guard !loaded else { return }; loaded = true
+            ffmpegReady = VDFEngine.mediaToolsAvailable
             do { groups = try VDFResults.load(); selection = groups.first?.id }
             catch { status = error.localizedDescription }
         }
