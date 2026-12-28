@@ -9,6 +9,7 @@ struct MINDApp: App {
             TabView {
                 InventoryView().tabItem { Label("Storage", systemImage: "externaldrive") }
                 MoviesView().tabItem { Label("Movies", systemImage: "film") }
+                DuplicatesView().tabItem { Label("Duplicates", systemImage: "square.on.square") }
             }
         }
             .defaultSize(width: 1080, height: 680)

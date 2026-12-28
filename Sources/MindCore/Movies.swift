@@ -119,6 +119,55 @@ public struct CurationTag: Codable, Equatable, Identifiable {
     }
 }
 
+public enum MediaKind: String, Codable, CaseIterable, Identifiable {
+    case movie = "Movie"
+    case tvSeries = "TV series"
+    case clip = "Clip"
+    case unknown = "Unknown"
+    public var id: String { rawValue }
+
+    /// Filename/parent-folder hints, not content analysis.
+    public static func hint(for path: String) -> MediaKind {
+        let url = URL(fileURLWithPath: path)
+        let stem = url.deletingPathExtension().lastPathComponent
+        if stem.range(of: #"(?i)(?:^|[^a-z0-9])(?:trailer|teaser|sample|clip|featurette)(?:$|[^a-z0-9])"#, options: .regularExpression) != nil { return .clip }
+        if stem.range(of: #"(?i)(?:^|[^a-z0-9])(?:s[0-9]{1,3}e[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3})(?:$|[^0-9])"#, options: .regularExpression) != nil { return .tvSeries }
+        let folders = url.deletingLastPathComponent().pathComponents
+        if folders.contains(where: { $0.range(of: #"(?i)^(season[ ._-]*[0-9]+|tv[ ._-]*(shows|series))$"#, options: .regularExpression) != nil }) { return .tvSeries }
+        return .unknown
+    }
+}
+public enum CatalogGrouping: String, CaseIterable, Identifiable {
+    case title = "Title"
+    case kind = "Media kind"
+    case format = "File type"
+    case size = "Combined size"
+    case volume = "Volume"
+    public var id: String { rawValue }
+    public static let sizeBuckets = ["Under 1 GB", "1–5 GB", "5–20 GB", "20–50 GB", "50 GB and up"]
+    public func key(for film: Film) -> String {
+        switch self {
+        case .title: return "All media"
+        case .kind: return film.kind.rawValue
+        case .format: return film.formatsLabel
+        case .size:
+            let size = film.combinedBytes
+            let thresholds: [Int64] = [1_000_000_000, 5_000_000_000, 20_000_000_000, 50_000_000_000]
+            return Self.sizeBuckets[thresholds.firstIndex(where: { size < $0 }) ?? thresholds.count]
+        case .volume: return film.volumesLabel
+        }
+    }
+    public func ordered(_ keys: [String]) -> [String] {
+        let order: [String]
+        switch self {
+        case .kind: order = MediaKind.allCases.map(\.rawValue)
+        case .size: order = Self.sizeBuckets
+        default: return keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        }
+        return order.filter { keys.contains($0) }
+    }
+}
+
 public struct MediaVersion: Codable, Equatable, Identifiable {
     public var id: String { path }
     public let path: String
@@ -145,9 +194,41 @@ public struct Film: Codable, Equatable, Identifiable {
     public var ratings: [FilmRating]
     public var tags: [CurationTag]
     public var candidates: [FilmMatch]
+    public var kindOverride: MediaKind?
+    public var kind: MediaKind { kindOverride ?? inferredKind }
+    public var catalogTitle: String {
+        if (kind == .tvSeries || kind == .clip), let version = versions.first, versions.count == 1, kindOverride == nil {
+            return URL(fileURLWithPath: version.path).deletingPathExtension().lastPathComponent
+        }
+        return title
+    }
+    public var inferredKind: MediaKind {
+        let hints = Set(versions.map { MediaKind.hint(for: $0.path) }.filter { $0 != .unknown })
+        if hints.count > 1 { return .unknown }
+        if let hint = hints.first { return hint }
+        if imdbID != nil { return .movie }
+        // A plausible non-numeric title with year is a candidate, not an identification.
+        let clean = MovieIdentity.normalize(title).replacingOccurrences(of: #"(?i)\b[0-9]{3,4}[pi]\b"#, with: "", options: .regularExpression)
+        return year != nil && clean.rangeOfCharacter(from: .letters) != nil ? .movie : .unknown
+    }
+    public var combinedBytes: Int64 { versions.reduce(0) { sum, version in
+        let (total, overflow) = sum.addingReportingOverflow(max(0, version.bytes))
+        return overflow ? Int64.max : total
+    } }
+    public var formatsLabel: String {
+        let formats = Set(versions.map(\.format).filter { !$0.isEmpty }).sorted()
+        return formats.isEmpty ? "Unknown format" : formats.joined(separator: " + ")
+    }
+    public var volumesLabel: String {
+        let volumes = Set(versions.map { version -> String in
+            let parts = URL(fileURLWithPath: version.path).pathComponents
+            return parts.count > 2 && parts[1] == "Volumes" ? parts[2] : "Local folders"
+        })
+        return volumes.count == 1 ? volumes.first! : volumes.isEmpty ? "Unknown volume" : "Multiple volumes"
+    }
     public init(title: String, year: Int?, versions: [MediaVersion]) {
         self.id = UUID(); self.title = title; self.year = year; self.versions = versions
-        self.ratings = []; self.tags = []; self.candidates = []
+        self.ratings = []; self.tags = []; self.candidates = []; self.kindOverride = nil
     }
     public mutating func setRating(_ rating: FilmRating) {
         ratings.removeAll { $0.source == rating.source }
@@ -196,7 +277,7 @@ public struct MovieLibrary: Codable, Equatable {
         var keyIndex: [String: [Int]] = [:]
         for (i, film) in films.enumerated() {
             for (j, version) in film.versions.enumerated() { pathIndex[version.path] = (i, j) }
-            if let key = MovieIdentity.key(film.title, film.year) { keyIndex[key, default: []].append(i) }
+            if film.kind != .tvSeries && film.kind != .clip, let key = MovieIdentity.key(film.title, film.year) { keyIndex[key, default: []].append(i) }
         }
         for file in files {
             if let (i, j) = pathIndex[file.path] {
@@ -204,7 +285,8 @@ public struct MovieLibrary: Codable, Equatable {
                 continue
             }
             let parsed = MovieIdentity.parse(file.path)
-            let key = MovieIdentity.key(parsed.title, parsed.year)
+            let hint = MediaKind.hint(for: file.path)
+            let key = hint == .tvSeries || hint == .clip ? nil : MovieIdentity.key(parsed.title, parsed.year)
             let matches = key.flatMap { keyIndex[$0] } ?? []
             if matches.count == 1, let i = matches.first {
                 pathIndex[file.path] = (i, films[i].versions.count)
@@ -376,7 +458,7 @@ public enum IMDbImport {
         if !tail.isEmpty { try body(String(decoding: tail, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))) }
     }
     public static func enrich(_ films: [Film], basics: URL, ratings: URL) throws -> [Film] {
-        let keys = Set(films.filter { $0.imdbID == nil }.compactMap { MovieIdentity.key($0.title, $0.year) })
+        let keys = Set(films.filter { $0.imdbID == nil && $0.kind != .tvSeries && $0.kind != .clip }.compactMap { MovieIdentity.key($0.title, $0.year) })
         let years = Set(films.compactMap(\.year))
         var matches: [String: [FilmMatch]] = [:]
         var wanted = Set(films.compactMap(\.imdbID).filter(MovieIdentity.validIMDbID))
@@ -418,7 +500,7 @@ public enum IMDbImport {
             var film = current
             if let id = film.imdbID {
                 if let rating = values[id] { film.setRating(rating) }
-            } else if let key = MovieIdentity.key(film.title, film.year) {
+            } else if film.kind != .tvSeries && film.kind != .clip, let key = MovieIdentity.key(film.title, film.year) {
                 film.candidates = (matches[key] ?? []).map { match in
                     var m = match; m.rating = values[m.imdbID]; return m
                 }

@@ -1,0 +1,12 @@
+MIND — Media Index
+License: GNU Affero General Public License, version 3 or (at your option) any later version (AGPL-3.0-or-later).
+
+MIND integrates with Video Duplicate Finder as a separately installed executable.
+Video Duplicate Finder: https://github.com/0x90d/videoduplicatefinder
+Upstream authors and contributors retain copyright. Upstream code is licensed
+under the GNU Affero General Public License, version 3 or later.
+MIND neither redistributes the upstream executable nor incorporates its source
+code; users may install the upstream CLI and GUI separately.
+
+Third-party film metadata, drive specifications, and other data are subject to
+their respective source terms; this software license does not relicense them.

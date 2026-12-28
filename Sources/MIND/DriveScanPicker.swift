@@ -4,21 +4,23 @@ import MindCore
 struct DriveScanPicker: View {
     let sources: [MovieScanSource]
     let notices: [String]
+    let contentScan: Bool
     let start: ([MovieScanSource]) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var selected: Set<String>
 
-    init(sources: [MovieScanSource], notices: [String], start: @escaping ([MovieScanSource]) -> Void) {
+    init(sources: [MovieScanSource], notices: [String], contentScan: Bool = false, start: @escaping ([MovieScanSource]) -> Void) {
         self.sources = sources
         self.notices = notices
+        self.contentScan = contentScan
         self.start = start
         _selected = State(initialValue: Set(sources.filter { !$0.protectedBackup }.map(\.id)))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Index mounted drives").font(.title2.bold())
-            Text("Choose the connected drives and NAS shares. MIND indexes video filenames and sizes, one source at a time. No video contents are read or changed.").font(.callout).foregroundStyle(.secondary)
+            Text(contentScan ? "Scan mounted drives with VDF" : "Index mounted drives").font(.title2.bold())
+            Text(contentScan ? "VDF reads video content locally to compare visual similarity and optional audio or AI fingerprints. No originals are moved or deleted." : "Choose the connected drives and NAS shares. MIND indexes video filenames and sizes, one source at a time. No video contents are read or changed.").font(.callout).foregroundStyle(.secondary)
             HStack {
                 Button("Select all non-backup sources") { selected = Set(sources.filter { !$0.protectedBackup }.map(\.id)) }
                 Button("Deselect all") { selected.removeAll() }
@@ -53,7 +55,7 @@ struct DriveScanPicker: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Index \(selected.count) sources") {
+                Button("\(contentScan ? "Use" : "Index") \(selected.count) sources") {
                     start(sources.filter { selected.contains($0.id) })
                 }.keyboardShortcut(.defaultAction).disabled(selected.isEmpty)
             }

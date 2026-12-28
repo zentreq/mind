@@ -6,6 +6,10 @@ struct MoviesView: View {
     @State private var library = MovieLibrary()
     @State private var selected: UUID?
     @State private var search = ""
+    @State private var groupBy = CatalogGrouping.kind
+    @State private var kindFilter: MediaKind?
+    @State private var formatFilter: String?
+    @State private var largestFirst = false
     @State private var busy = false
     @State private var status = "Select a movie folder to index."
     @State private var loadFailed = false
@@ -28,8 +32,58 @@ struct MoviesView: View {
         library.films.filter { film in
             (!culturalOnly || !film.tags.isEmpty) &&
             (sourceFilter.map { kind in film.tags.contains { $0.kind == kind } } ?? true) &&
-            (search.isEmpty || film.title.localizedCaseInsensitiveContains(search) || String(film.year ?? 0).contains(search))
-        }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            (kindFilter == nil || film.kind == kindFilter) &&
+            (formatFilter.map { format in film.versions.contains { $0.format == format } } ?? true) &&
+            (search.isEmpty || film.title.localizedCaseInsensitiveContains(search) || String(film.year ?? 0).contains(search) || film.versions.contains { $0.path.localizedCaseInsensitiveContains(search) })
+        }.sorted { lhs, rhs in
+            if largestFirst && lhs.combinedBytes != rhs.combinedBytes { return lhs.combinedBytes > rhs.combinedBytes }
+            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+        }
+    }
+    private var formats: [String] { Array(Set(library.films.flatMap { $0.versions.map(\.format) })).filter { !$0.isEmpty }.sorted() }
+    private struct CatalogSection: Identifiable {
+        let id: String
+        let films: [Film]
+    }
+    private var sections: [CatalogSection] {
+        let groups = Dictionary(grouping: filtered) { groupBy.key(for: $0) }
+        return groupBy.ordered(Array(groups.keys)).map { CatalogSection(id: $0, films: groups[$0] ?? []) }
+    }
+    private func reveal(_ version: MediaVersion) {
+        guard version.path.hasPrefix("/"), FileManager.default.fileExists(atPath: version.path) else {
+            status = "Original file is unavailable. Reconnect its drive or NAS share."
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: version.path)])
+    }
+    private func catalogRow(_ film: Film) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(film.catalogTitle).fontWeight(.medium).lineLimit(1)
+                Text(film.formatsLabel + " · " + ByteCountFormatter.string(fromByteCount: film.combinedBytes, countStyle: .decimal))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(film.kind.rawValue + " · " + String(film.versions.count) + " files" + (film.year.map { " · " + String($0) } ?? ""))
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if let version = film.versions.first, film.versions.count == 1 {
+                Button { reveal(version) } label: { Image(systemName: "folder") }
+                    .buttonStyle(.borderless).help("Reveal original in Finder")
+            } else if !film.versions.isEmpty {
+                Menu {
+                    ForEach(film.versions) { version in
+                        Button(version.path) { reveal(version) }
+                    }
+                } label: { Image(systemName: "folder") }
+                .menuStyle(.borderlessButton).fixedSize().help("Reveal a specific version in Finder")
+            }
+        }
+        .contextMenu {
+            ForEach(film.versions) { version in
+                Button("Reveal " + version.path + " in Finder") { reveal(version) }
+            }
+        }
+        .tag(film.id)
     }
     @discardableResult
     private func persist(_ next: MovieLibrary) -> Bool {
@@ -194,23 +248,32 @@ struct MoviesView: View {
     var body: some View {
         NavigationSplitView {
             VStack(alignment: .leading, spacing: 10) {
-                TextField("Search films", text: $search).textFieldStyle(.roundedBorder)
+                TextField("Search titles or paths", text: $search).textFieldStyle(.roundedBorder)
                 Toggle("Curated collection", isOn: $culturalOnly).toggleStyle(.checkbox)
                 Picker("Curation", selection: $sourceFilter) {
                     Text("All sources").tag(nil as CurationKind?)
                     ForEach(CurationKind.allCases) { kind in Text(kind.rawValue).tag(Optional(kind)) }
                 }
+                Picker("Group by", selection: $groupBy) {
+                    ForEach(CatalogGrouping.allCases) { Text($0.rawValue).tag($0) }
+                }
+                Picker("Kind", selection: $kindFilter) {
+                    Text("All media").tag(nil as MediaKind?)
+                    ForEach(MediaKind.allCases) { Text($0.rawValue).tag(Optional($0)) }
+                }
+                Picker("File type", selection: $formatFilter) {
+                    Text("All file types").tag(nil as String?)
+                    ForEach(formats, id: \.self) { Text($0).tag(Optional($0)) }
+                }
+                Toggle("Largest first", isOn: $largestFirst).toggleStyle(.checkbox)
                 List(selection: $selected) {
-                    ForEach(filtered) { film in
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(film.title).fontWeight(.medium)
-                            Text([film.year.map(String.init) ?? "Year unknown", "\(film.versions.count) files", film.tags.isEmpty ? nil : "\(film.tags.count) tags"].compactMap { $0 }.joined(separator: " · "))
-                                .font(.caption).foregroundStyle(.secondary)
+                    ForEach(sections) { section in
+                        Section(section.id + " · " + String(section.films.count)) {
+                            ForEach(section.films) { film in catalogRow(film) }
                         }
-                        .tag(film.id)
                     }
                 }
-                Text("\(library.films.count) candidate films · \(library.films.reduce(0) { $0 + $1.versions.count }) files").font(.caption).foregroundStyle(.secondary)
+                Text("\(filtered.count) groups · \(filtered.reduce(0) { $0 + $1.versions.count }) files shown").font(.caption).foregroundStyle(.secondary)
             }.padding(10).navigationSplitViewColumnWidth(min: 260, ideal: 310)
         } detail: {
             VStack(alignment: .leading, spacing: 8) {
@@ -339,6 +402,14 @@ struct FilmEditor: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text(film.title).font(.title.bold())
                 Text("Filename grouping is provisional. No file is approved for deletion.").font(.caption).foregroundStyle(.secondary)
+                Picker("Media kind", selection: Binding<MediaKind?>(
+                    get: { film.kindOverride },
+                    set: { value in var edited = film; edited.kindOverride = value; save(edited) }
+                )) {
+                    Text("Automatic · " + film.inferredKind.rawValue).tag(nil as MediaKind?)
+                    ForEach(MediaKind.allCases) { Text($0.rawValue).tag(Optional($0)) }
+                }
+                Text("Automatic classification uses filename, folder and confirmed movie identity hints.").font(.caption).foregroundStyle(.secondary)
                 HStack {
                     TextField("Title", text: $title)
                     TextField("Year", text: $year).frame(width: 80)
@@ -466,7 +537,16 @@ struct FilmEditor: View {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(film.versions) { version in
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("\(version.format) · \(ByteCountFormatter.string(fromByteCount: version.bytes, countStyle: .decimal))").fontWeight(.medium)
+                                HStack {
+                                    Text("\(version.format) · \(ByteCountFormatter.string(fromByteCount: version.bytes, countStyle: .decimal))").fontWeight(.medium)
+                                    Spacer()
+                                    Button("Reveal in Finder") {
+                                        guard version.path.hasPrefix("/"), FileManager.default.fileExists(atPath: version.path) else {
+                                            notice = "Original file is unavailable. Reconnect its drive or NAS share."; return
+                                        }
+                                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: version.path)])
+                                    }
+                                }
                                 Text(version.path).font(.caption).textSelection(.enabled).foregroundStyle(.secondary)
                             }
                         }

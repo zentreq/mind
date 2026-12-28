@@ -2,6 +2,14 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.6.0 — VDF engine integration and catalog browsing
+
+- **Duplicates** calls the separately installed upstream Video Duplicate Finder CLI for classic, perceptual, AI and audio-fingerprint matching. Choose sources, review candidate groups and reveal originals in Finder; import/export VDF JSON. Install the upstream CLI and FFmpeg separately. This is an engine integration, not the complete VDF desktop UI or a replacement for all VDF features.
+- **Movies** groups by media kind (Movie, TV series, Clip, Unknown), file type combination, combined size, volume or title, and sorts largest-first. Media kind is provisional, editable, and conservatively inferred from filenames/folders and confirmed movie identity. Existing indexes remain compatible. Ambiguous numbered files stay Unknown.
+- Reveal the original in Finder directly from each movie row (choose the exact version when several exist), the detail view, and duplicate results.
+- New rounded-square macOS icon; retains the five-color palette.
+- MIND is licensed AGPL-3.0-or-later, with upstream credit. See [VDF setup, modes and limitations](docs/vdf-integration.md).
+
 ## v0.5.0 — Multi-drive indexing
 
 - **Index drives** discovers the currently mounted external drives and NAS shares, then presents a checklist of sources. Backup-named drives and sources assigned the Protected backup role are excluded by default; they can be explicitly opted in for read-only indexing.
@@ -74,9 +82,16 @@ The seed catalog contains independently recorded model facts, source URLs and ev
 
 1. Confirm real macOS discovery on diverse local devices, expand catalog and add user-confirmed hardware overrides.
 2. Migrate the initial local JSON catalog to SQLite; track physical-volume identities and disconnected sources, improve title matching, and add incremental scan resumption.
-3. Integrate Video Duplicate Finder CLI as an optional external tool with JSON import; verify version compatibility. Do not copy its AGPL code into this app without a licensing decision.
+3. Expand VDF integration: test real scans, integrate duplicate groups with movie identities, and expose more review functions.
 4. FFprobe/stream comparison to distinguish equivalent remuxes, encodes, HDR/audio/subtitle/chapter differences and alternate cuts. A visual match alone is never deletion evidence.
 5. Capacity-aware playback/archival recommendations and backup protection. No file removal without explicitly approved, separately verified operations.
 6. Optional benchmarks (read-only by default; writing only to an approved temporary test file).
 
-This milestone implements inventory, local movie cataloging, rating import/manual entry and curation. Visual duplicate matching, technical remux verification, AI enrichment, benchmarks, wider authorized provider integrations, transfers and deletion review remain planned.
+The CLI integration exposes existing VDF matching modes, but full desktop VDF feature parity and technical remux verification, AI identity enrichment, benchmarks, wider authorized provider integrations, transfers and deletion review remain planned.
+
+## License
+
+MIND is free and open-source software under [AGPL-3.0-or-later](LICENSE).
+See [NOTICE](NOTICE) for upstream attribution and third-party data terms.
+Video Duplicate Finder is installed separately; its source and releases
+remain available from the upstream project.
