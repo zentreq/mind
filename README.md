@@ -2,6 +2,15 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.4.0 — Storage inspector (preview)
+
+- Compact two-line storage rows preserve the selected drive's full inspector and fit more sources on screen.
+- Expanded manufacturer-linked exact model catalog: Seagate Enterprise Capacity ST10000NM0046, WD Red Plus WD80EFZZ, WD_BLACK SN750, Samsung T5/T7 and Kingston XS1000. Published single transfer ceilings are distinct from separate read/write ratings.
+- Show heuristic large-file read/write ranges, reported USB link ceilings when available, and assumptions about missing link rates and Thunderbolt performance. No measurements are invented; actual throughput remains unmeasured.
+- Optional **Read SMART** calls the locally installed smartctl read-only, with no administrator elevation, driver installation, self-test, unmount or SMART enablement. Unavailable SMART data is not evidence that the disk lacks SMART or is healthy.
+- **Configure NAS** records a user-confirmed NAS and one pool with identical backing disks, RAID if known, link rate if known and shares mapped by local mount path. Raw capacity is not usable capacity; share free space is not additive. No automatic NAS connection or health monitoring.
+- Full Xcode is not required for packaging if standalone Apple Command Line Tools provide the needed Swift/SDK version. XCTest may require full Xcode; it may be skipped locally (CI runs tests).
+
 ## v0.3.0 — Film curation (preview)
 
 - Filter the Movies catalog by specific preservation distinctions, awards, curated collections and personal tags.
@@ -36,10 +45,10 @@ See [movie metadata policy](docs/movie-metadata.md).
 
 ## Build and run
 
-Requires macOS 13 or later and Xcode command line tools. On macOS:
+Requires macOS 13 or later and compatible Apple Command Line Tools (Swift 5.9+). On macOS:
 
 ```sh
-swift test
+# Optional: swift test (requires an XCTest-capable toolchain)
 bash scripts/build-macos.sh arm64
 open dist/MIND.app
 ```

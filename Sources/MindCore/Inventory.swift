@@ -65,6 +65,43 @@ public enum Inventory {
         return result
     }
 
+    // USB profiler speed strings may be symbolic (up_to_10_gb_per_sec)
+    // or human-readable. Only parse explicit bit-rate units.
+    static func parseUSBRate(_ text: String) -> Double? {
+        let normalized = text.lowercased().replacingOccurrences(of: "_", with: " ")
+        let pattern = #"([0-9]+(?:[.,][0-9]+)?)\s*(gb|mb|kb)(?:/s|ps| per sec| per second)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)),
+              let valueRange = Range(match.range(at: 1), in: normalized),
+              let unitRange = Range(match.range(at: 2), in: normalized),
+              let value = Double(normalized[valueRange].replacingOccurrences(of: ",", with: ".")), value > 0 else { return nil }
+        switch normalized[unitRange] {
+        case "gb": return value
+        case "mb": return value / 1000
+        default: return value / 1_000_000
+        }
+    }
+    static func usbLinkRates(_ object: Any) -> [String: Double] {
+        guard let root = object as? PropertyMap, let usb = root["SPUSBDataType"] else { return [:] }
+        var result: [String: Double] = [:]
+        func visit(_ current: Any, inherited: Double?) {
+            if let node = current as? PropertyMap {
+                let own = (node["speed"] as? String).flatMap(parseUSBRate)
+                let rate: Double? = own.map { min($0, inherited ?? $0) } ?? inherited
+                if let id = (node["bsd_name"] ?? node["bsdName"]) as? String,
+                   id.range(of: "^disk[0-9]+$", options: .regularExpression) != nil,
+                   let rate {
+                    result[id] = min(result[id] ?? rate, rate)
+                }
+                for value in node.values { visit(value, inherited: rate) }
+            } else if let list = current as? [Any] {
+                for value in list { visit(value, inherited: inherited) }
+            }
+        }
+        visit(usb, inherited: nil)
+        return result
+    }
+
     public static func discover() -> DiscoveryResult {
         var notices: [String] = []
         let listing = plist(["list", "-plist", "external", "physical"])
@@ -74,9 +111,11 @@ public enum Inventory {
         if apfs == nil { notices.append("APFS mapping unavailable; some local volumes may be absent.") }
         let stores = apfsStores(apfs ?? [:])
         var names: [String: String] = [:]
+        var usbRates: [String: Double] = [:]
         if let data = command("/usr/sbin/system_profiler", ["-json", "-timeout", "15", "SPUSBDataType", "SPNVMeDataType", "SPSerialATADataType"]),
            let obj = try? JSONSerialization.jsonObject(with: data) {
             names = mediaNames(obj)
+            usbRates = usbLinkRates(obj)
         } else { notices.append("Hardware profiler unavailable; model names may be generic.") }
 
         var physical = [String: PropertyMap]()
@@ -84,7 +123,12 @@ public enum Inventory {
 
         func make(_ id: String, name: String, mount: String?, physicalIDs: [String], volume: PropertyMap, total: Int64?, free: Int64?, network: Bool) -> StorageItem {
             let physicalInfo = physicalIDs.count == 1 ? physical[physicalIDs[0]] ?? [:] : [:]
-            let model = physicalIDs.count == 1 ? (names[physicalIDs[0]] ?? physicalInfo["MediaName"] as? String ?? "Unknown") : (network ? "Network share" : "Unknown")
+            let profiledModel = physicalIDs.count == 1 ? names[physicalIDs[0]] : nil
+            let diskModel = physicalInfo["MediaName"] as? String
+            // Some profilers return an enclosure label; prefer the exact catalog match from either hardware source.
+            let model = physicalIDs.count == 1
+                ? ([profiledModel, diskModel].compactMap { $0 }.first { HardwareCatalog.lookup($0) != nil } ?? profiledModel ?? diskModel ?? "Unknown")
+                : (network ? "Network share" : "Unknown")
             let transport = network ? "Network" : (physicalInfo["BusProtocol"] as? String ?? volume["BusProtocol"] as? String ?? "Unknown")
             // Match only the hardware model, never the friendly user volume name.
             let spec = HardwareCatalog.lookup(model)
@@ -95,7 +139,8 @@ public enum Inventory {
             return StorageItem(id: id, name: name, mount: mount, physicalIDs: physicalIDs, model: model,
                                transport: transport, filesystem: volume["FilesystemType"] as? String ?? "Unknown",
                                total: total, free: free, technology: technology, evidence: evidence, spec: spec,
-                               smart: physicalInfo["SMARTStatus"] as? String ?? "Not reported", recommended: role)
+                               smart: physicalInfo["SMARTStatus"] as? String ?? "Not reported", recommended: role,
+                               reportedLinkGbps: physicalIDs.count == 1 && transport.lowercased().contains("usb") ? usbRates[physicalIDs[0]] : nil)
         }
 
         let keys: [URLResourceKey] = [.volumeNameKey, .volumeUUIDStringKey, .volumeIsLocalKey,
