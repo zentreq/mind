@@ -49,7 +49,7 @@ trap 'rm -rf "$work"' EXIT
 /usr/bin/tar -xzf "$archive" -C "$work"
 engine="$work/outputCLI"
 [[ -x "$engine/vdf-cli" ]] || { echo "Official archive has no executable outputCLI/vdf-cli." >&2; exit 1; }
-/usr/bin/lipo -verify_arch "$arch" "$engine/vdf-cli"
+/usr/bin/lipo "$engine/vdf-cli" -verify_arch "$arch"
 /usr/bin/codesign --verify --strict "$engine/vdf-cli"
 # Verify the release can actually launch on this Mac and supports our CLI.
 # Skip execution for cross-architecture packages; architecture/signature checks still apply.
@@ -66,6 +66,8 @@ target="$app/Contents/Resources/VDF-engine"
 rm -rf "$target"
 mkdir -p "$app/Contents/Resources"
 /usr/bin/ditto "$engine" "$target"
+[[ -x "$target/vdf-cli" ]] || { echo "Copying VDF into the app failed." >&2; exit 1; }
+/usr/bin/codesign --verify --strict "$target/vdf-cli"
 cp "$source_archive" "$app/Contents/Resources/VDF-source-$version.tar.gz"
 cat > "$app/Contents/Resources/VDF-SOURCE.txt" <<INFO
 Video Duplicate Finder $version (AGPL-3.0-or-later)

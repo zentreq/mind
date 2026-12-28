@@ -170,7 +170,7 @@ public enum VDFEngine {
 
     public static var bundledExecutable: String? {
         guard let folder = Bundle.main.resourceURL else { return nil }
-        let path = folder.appendingPathComponent("VDF-engine/vdf-cli").path
+        let path = folder.appendingPathComponent("VDF-engine", isDirectory: true).appendingPathComponent("vdf-cli").path
         return validExecutable(path) ? path : nil
     }
 

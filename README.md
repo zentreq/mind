@@ -2,6 +2,12 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.6.3 — Fix macOS package assembly
+
+- Fixed the order of the macOS `lipo` architecture-check arguments for both the bundled VDF executable and CI. The previous build downloaded the correct, verified engine but stopped at this check before copying VDF into MIND.
+- Build in a temporary staging directory and publish the app/ZIP only after both executables and the signed bundle pass verification. A failed build no longer leaves an incomplete new app under `dist/MIND.app`.
+- After building, the script prints the verified VDF executable path. Quit any running copy before launching the freshly built app.
+
 ## v0.6.2 — Built-in VDF duplicate engine
 
 - The macOS packaging script downloads the official Native AOT Video Duplicate Finder **v4.2.0** CLI for the selected architecture, verifies the published SHA-256, includes the unchanged executable and its corresponding upstream source, and checks its signature and architecture. No separately installed VDF GUI or .NET SDK is required.

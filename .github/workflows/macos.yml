@@ -17,7 +17,11 @@ jobs:
       - name: Build Apple Silicon app
         run: bash scripts/build-macos.sh arm64
       - name: Verify executable architecture
-        run: lipo -verify_arch arm64 dist/MIND.app/Contents/MacOS/MIND
+        run: |
+          lipo dist/MIND.app/Contents/MacOS/MIND -verify_arch arm64
+          lipo dist/MIND.app/Contents/Resources/VDF-engine/vdf-cli -verify_arch arm64
+          codesign --verify --strict dist/MIND.app
+          codesign --verify --strict dist/MIND.app/Contents/Resources/VDF-engine/vdf-cli
       - name: Install FFmpeg for the synthetic integration test
         run: |
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
