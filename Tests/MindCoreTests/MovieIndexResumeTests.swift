@@ -11,7 +11,7 @@ final class MovieIndexResumeTests: XCTestCase {
         let sub = source.appendingPathComponent("a-folder", isDirectory: true)
         try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
         let a = sub.appendingPathComponent("First.2000.mp4")
-        let b = source.appendingPathComponent("Second.2001.mkv")
+        let b = source.appendingPathComponent("z-Second.2001.mkv")
         try Data([1]).write(to: a); try Data([2]).write(to: b)
         let selected = MovieScanSource(folder: source)
         let walker = MovieIndexWalker(source: selected)

@@ -12,6 +12,10 @@ public struct ExternalFilmMatch: Codable, Equatable, Identifiable, Sendable {
     public let rottenTomatoesID: String?
     public let letterboxdID: String?
     public let recorded: Date
+    public var appleTVID: String?
+    public var itunesID: String?
+    public var tvdbID: String?
+    public var releaseYear: Int?
 
     public struct MediaLink: Identifiable {
         public let id: String
@@ -27,10 +31,12 @@ public struct ExternalFilmMatch: Codable, Equatable, Identifiable, Sendable {
             guard let value, Self.valid(value, pattern), let url = URL(string: prefix + value + suffix) else { return }
             result.append(MediaLink(id: name, url: url))
         }
+        add("Apple TV", appleTVID, #"^umc\.cmc\.[a-z0-9]{22,25}$"#, "https://tv.apple.com/movie/")
         add("IMDb", imdbID, #"^tt[0-9]{7,16}$"#, "https://www.imdb.com/title/", "/")
         add("TMDb", tmdbID, #"^[0-9]{1,12}$"#, "https://www.themoviedb.org/movie/")
         add("Rotten Tomatoes", rottenTomatoesID, #"^m/[A-Za-z0-9_-]+$"#, "https://www.rottentomatoes.com/")
         add("Letterboxd", letterboxdID, #"^[A-Za-z0-9_-]+$"#, "https://letterboxd.com/film/", "/")
+        add("TVDB", tvdbID, #"^[1-9][0-9]{0,15}$"#, "https://thetvdb.com/dereferrer/movie/")
         add("Wikidata", wikidataID, #"^Q[1-9][0-9]{0,15}$"#, "https://www.wikidata.org/wiki/")
         return result
     }
@@ -39,16 +45,20 @@ public struct ExternalFilmMatch: Codable, Equatable, Identifiable, Sendable {
 public enum MediaLinkLookup {
     public struct Input: Sendable {
         public let title: String
-        public let year: Int
+        public let year: Int?
         public let imdbID: String?
+        public let tmdbID: String?
+        public let itunesID: String?
         public init?(film: Film) {
             guard film.kind == .movie, let year = film.year, (1880...2100).contains(year),
                   !film.title.isEmpty, film.title.count <= 200 else { return nil }
-            self.title = film.title; self.year = year
-            self.imdbID = film.imdbID.flatMap { MovieIdentity.validIMDbID($0) ? $0 : nil }
+            self.init(title: film.title, year: year, imdbID: film.imdbID)
         }
-        public init(title: String, year: Int, imdbID: String? = nil) {
-            self.title = title; self.year = year; self.imdbID = imdbID
+        public init(title: String, year: Int?, imdbID: String? = nil, tmdbID: String? = nil, itunesID: String? = nil) {
+            self.title = title; self.year = year
+            self.imdbID = imdbID.flatMap { $0.range(of: #"^tt[0-9]{7,16}$"#, options: .regularExpression) != nil ? $0 : nil }
+            self.tmdbID = tmdbID.flatMap { $0.range(of: #"^[1-9][0-9]{0,15}$"#, options: .regularExpression) != nil ? $0 : nil }
+            self.itunesID = itunesID.flatMap { $0.range(of: #"^[1-9][0-9]{0,15}$"#, options: .regularExpression) != nil ? $0 : nil }
         }
     }
 
@@ -62,10 +72,19 @@ public enum MediaLinkLookup {
             let tmdb: Term?
             let rt: Term?
             let letterboxd: Term?
+            let apple: Term?
+            let itunes: Term?
+            let tvdb: Term?
+            let releaseYear: Term?
         }
         let results: Results
     }
     public static let batchSize = 10
+    public static func tmdbMatch(imdb: String, movie: TMDbMovieMetadata) -> ExternalFilmMatch {
+        ExternalFilmMatch(wikidataID: "", imdbID: imdb, tmdbID: movie.id,
+                          rottenTomatoesID: nil, letterboxdID: nil, recorded: Date(),
+                          releaseYear: movie.year)
+    }
 
     private static func literal(_ value: String) throws -> String {
         // JSON string escaping is also valid SPARQL string escaping; do not
@@ -81,17 +100,27 @@ public enum MediaLinkLookup {
         guard !inputs.isEmpty, inputs.count <= batchSize else { throw MovieError.invalid("Invalid media lookup batch.") }
         var titles: [String] = []
         var ids: [String] = []
+        var tmdbIDs: [String] = []
+        var appleIDs: [String] = []
         for (index, input) in inputs.enumerated() {
-            if let imdb = input.imdbID, imdb.range(of: #"^tt[0-9]{7,16}$"#, options: .regularExpression) != nil {
+            if let imdb = input.imdbID {
                 ids.append("(\(index) \(try literal(imdb)))")
-            } else {
-                guard !input.title.isEmpty, input.title.count <= 200, (1880...2100).contains(input.year) else {
-                    throw MovieError.invalid("Invalid media lookup title or year.")
-                }
+                continue
+            }
+            if let tmdb = input.tmdbID {
+                tmdbIDs.append("(\(index) \(try literal(tmdb)))")
+                continue
+            }
+            if let itunes = input.itunesID {
+                appleIDs.append("(\(index) \(try literal(itunes)))")
+            }
+            if let year = input.year, (1880...2100).contains(year), MovieMetadataMatcher.plausibleTitle(input.title) {
                 let name = try literal(input.title)
                 for language in ["en", "de"] {
-                    titles.append("(\(index) \(name)@\(language) \(input.year))")
+                    titles.append("(\(index) \(name)@\(language) \(year))")
                 }
+            } else if input.itunesID == nil {
+                throw MovieError.invalid("Invalid media lookup title or year.")
             }
         }
         var branches: [String] = []
@@ -111,16 +140,35 @@ public enum MediaLinkLookup {
             }
             """)
         }
+        if !tmdbIDs.isEmpty {
+            branches.append("""
+            { VALUES (?index ?tmdbKey) { \(tmdbIDs.joined(separator: " ")) }
+              ?item wdt:P4947 ?tmdbKey; wdt:P345 ?imdb .
+            }
+            """)
+        }
+        if !appleIDs.isEmpty {
+            branches.append("""
+            { VALUES (?index ?itunesKey) { \(appleIDs.joined(separator: " ")) }
+              ?item wdt:P6398 ?itunesKey; wdt:P345 ?imdb .
+            }
+            """)
+        }
+        guard !branches.isEmpty else { throw MovieError.invalid("No searchable titles.") }
         let query = """
         PREFIX wd: <http://www.wikidata.org/entity/>
         PREFIX wdt: <http://www.wikidata.org/prop/direct/>
         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
         PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
-        SELECT DISTINCT ?index ?item ?imdb ?tmdb ?rt ?letterboxd WHERE {
+        SELECT DISTINCT ?index ?item ?imdb ?tmdb ?rt ?letterboxd ?apple ?itunes ?tvdb ?releaseYear WHERE {
           \(branches.joined(separator: "\nUNION\n"))
           OPTIONAL { ?item wdt:P4947 ?tmdb }
           OPTIONAL { ?item wdt:P1258 ?rt }
           OPTIONAL { ?item wdt:P6127 ?letterboxd }
+          OPTIONAL { ?item wdt:P9586 ?apple }
+          OPTIONAL { ?item wdt:P6398 ?itunes }
+          OPTIONAL { ?item wdt:P12196 ?tvdb }
+          OPTIONAL { ?item wdt:P577 ?date . BIND(YEAR(?date) AS ?releaseYear) }
         }
         LIMIT 501
         """
@@ -134,7 +182,7 @@ public enum MediaLinkLookup {
         request.httpBody = body
         request.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
         request.setValue("application/sparql-results+json", forHTTPHeaderField: "Accept")
-        request.setValue("MIND/0.7 (https://github.com/zentreq/mind)", forHTTPHeaderField: "User-Agent")
+        request.setValue("MIND/0.8 (https://github.com/zentreq/mind)", forHTTPHeaderField: "User-Agent")
         return request
     }
 
@@ -175,7 +223,11 @@ public enum MediaLinkLookup {
                     tmdbID: unique(group.compactMap { $0.tmdb?.value }, pattern: #"^[0-9]{1,12}$"#),
                     rottenTomatoesID: unique(group.compactMap { $0.rt?.value }, pattern: #"^m/[A-Za-z0-9_-]+$"#),
                     letterboxdID: unique(group.compactMap { $0.letterboxd?.value }, pattern: #"^[A-Za-z0-9_-]+$"#),
-                    recorded: Date()))
+                    recorded: Date(),
+                    appleTVID: unique(group.compactMap { $0.apple?.value }, pattern: #"^umc\.cmc\.[a-z0-9]{22,25}$"#),
+                    itunesID: unique(group.compactMap { $0.itunes?.value }, pattern: #"^[1-9][0-9]{0,15}$"#),
+                    tvdbID: unique(group.compactMap { $0.tvdb?.value }, pattern: #"^[1-9][0-9]{0,15}$"#),
+                    releaseYear: group.compactMap { $0.releaseYear.flatMap { Int($0.value) } }.filter { (1880...2100).contains($0) }.min()))
             }
             results[index].sort { $0.id < $1.id }
         }

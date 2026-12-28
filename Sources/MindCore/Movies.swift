@@ -199,6 +199,11 @@ public struct Film: Codable, Equatable, Identifiable {
     public var candidates: [FilmMatch]
     /// nil = not looked up, [] = checked without a match.
     public var externalMatches: [ExternalFilmMatch]?
+    public var embeddedMetadata: EmbeddedMovieMetadata?
+    public var appleMetadata: AppleMovieMetadata?
+    public var tmdbMetadata: TMDbMovieMetadata?
+    public var metadataRevision: Int?
+    public var identitySource: String?
     public var kindOverride: MediaKind?
     public var kind: MediaKind { kindOverride ?? inferredKind }
     public var catalogTitle: String {
@@ -243,6 +248,7 @@ public struct Film: Codable, Equatable, Identifiable {
         if imdbID != match.imdbID { ratings.removeAll { $0.source == .imdb } }
         if let matches = externalMatches, !matches.contains(where: { $0.imdbID == match.imdbID }) { externalMatches = nil }
         imdbID = match.imdbID
+        identitySource = nil
         if let rating = match.rating { setRating(rating) }
         candidates = []
     }

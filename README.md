@@ -2,6 +2,16 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.8.0 — Apple-first automatic movie metadata
+
+- **Automatic matching** runs on opening an existing catalog or completing an index, after one explicit opt-in. Match metadata starts/resumes immediately; the selected film is checked first. Results are saved in the movie index; prior v0.7 lookup results are revisited once with the new matcher. Pause and Retry unmatched remain available.
+- Read existing MP4/M4V/MOV and MKV container title, release-date, IMDb, TMDb and iTunes content-ID tags with the locally detected FFprobe. At most two available versions per group are probed, with a 12-second per-file timeout. Unavailable FFprobe/files fall back to the catalog title and year. No source file is modified. Unknown files are not searched by title unless there is movie-folder or embedded metadata evidence.
+- Prefer Apple's public [iTunes Search API](https://developer.apple.com/library/archive/documentation/AudioVideo/Conceptual/iTuneSearchAPI/) movie catalog; US first (Wikidata's iTunes ID is US-specific), then Germany for unmatched title searches. Store factual title/year/genre/credited artist/runtime and direct catalog link; no artwork, previews or synopsis downloads. Requests are paced to roughly 20/minute, so the first pass through a large library can take hours.
+- Optional **TMDb token…** enables direct TMDb API movie-search fallback when Apple does not match; provide your own API Read Access Token, stored in the macOS Keychain. Movie data provided by TMDb; MIND is not endorsed by TMDb. No token is committed to this public repository.
+- Wikidata supplies cross-links to Apple TV, IMDb, TMDb, Rotten Tomatoes, Letterboxd and TheTVDB where identifiers exist. Direct TheTVDB API metadata is not enabled (requires authorized project access); episodic TV matching is not implemented. IMDb ratings still use official local dataset import; Rotten Tomatoes/Letterboxd links do not supply live ratings.
+- A unique title/year or matching catalog identifier attaches the IMDb identity automatically, with provenance shown. Conflicting metadata and ambiguous candidates remain for review; a manually confirmed identity or existing curation is not overwritten. Title grouping remains provisional and none of these matches proves identical video content.
+- Corrected the resume regression fixture so directory order reflects its UTF-8 sort order. The earlier test expected a lowercase directory to sort before an uppercase filename.
+
 ## v0.7.0 — Resume indexing and automatic movie links
 
 - **Pause / Resume indexing** saves the ordered source queue, directory cursor, counters and indexed records atomically. Checkpoints are written after up to 3,000 entries or roughly five seconds of traversal, and when pausing. Reopening MIND or reconnecting an unavailable source lets you continue from the last saved position rather than repeat completed sources or directories. A slow filesystem operation can delay pause/checkpoints; if the directory tree changes while paused, run a fresh index to discover new or moved entries before the cursor. Discarding a resume position retains indexed records. Reset index also clears the pending job.

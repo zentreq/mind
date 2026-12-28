@@ -26,7 +26,8 @@ struct MoviesView: View {
     @State private var scanFinished = 0
     @State private var scanCurrent = MovieScanProgressDisplay()
     @State private var scanSummaries: [ScanSummary] = []
-    @AppStorage("mind.autoMediaLinks") private var autoMediaLinks = false
+    @AppStorage("mind.autoMetadataV2") private var autoMediaLinks = false
+    @AppStorage("mind.metadataPromptedV2") private var metadataPrompted = false
     @State private var linking = false
     @State private var stopLinks = false
     @State private var linksDone = 0
@@ -233,75 +234,181 @@ struct MoviesView: View {
                 }
             }
             scanControl = nil; activeSource = nil; busy = false; stopping = false
-            if !failureSaving, library.indexJob == nil, autoMediaLinks { startLinkLookup() }
+            if !failureSaving, library.indexJob == nil { offerAutomaticMetadata() }
         }
     }
     private func allowLinkLookup() -> Bool {
         let alert = NSAlert()
-        alert.messageText = "Find movie links using Wikidata?"
-        alert.informativeText = "MIND sends inferred movie titles and release years (or confirmed IMDb IDs) to the public Wikidata query service. No full paths, file contents or storage information are sent. Results are saved locally as suggestions. No account or API key is required."
-        alert.addButton(withTitle: "Allow lookup")
+        alert.messageText = "Automatically identify your movies?"
+        alert.informativeText = "MIND reads existing container metadata locally with FFprobe when available, and searches Apple’s public movie catalog first. If configured, TMDb is the fallback; Wikidata resolves cross-database IDs. Only candidate titles, release years and media identifiers are sent. Full paths and media contents stay local. High-confidence matches are attached to your catalog automatically; uncertain matches remain for review."
+        alert.addButton(withTitle: "Enable automatic matching")
         alert.addButton(withTitle: "Cancel")
         return alert.runModal() == .alertFirstButtonReturn
     }
+
+    private func offerAutomaticMetadata() {
+        guard !busy, loaded, !loadFailed, !library.films.isEmpty else { return }
+        if autoMediaLinks { startLinkLookup(); return }
+        guard !metadataPrompted else { return }
+        metadataPrompted = true
+        if allowLinkLookup() { autoMediaLinks = true; startLinkLookup() }
+    }
+
+    private struct PreparedMetadata {
+        let index: Int
+        let tags: EmbeddedMovieMetadata
+        let apple: AppleMovieMetadata?
+        let tmdb: TMDbMovieMetadata?
+        let input: MediaLinkLookup.Input
+    }
+
     private func startLinkLookup(retryUnmatched: Bool = false) {
         guard !busy, loaded, !loadFailed else { return }
-        let pending = library.films.indices.compactMap { index -> (Int, MediaLinkLookup.Input)? in
+        let pending = library.films.indices.filter { index in
             let film = library.films[index]
-            guard film.externalMatches == nil || (retryUnmatched && film.externalMatches?.isEmpty == true),
-                  let input = MediaLinkLookup.Input(film: film) else { return nil }
-            return (index, input)
+            return film.kind != .tvSeries && film.kind != .clip &&
+                (film.metadataRevision != MovieMetadataMatcher.revision ||
+                 (retryUnmatched && (film.imdbID == nil || film.appleMetadata == nil)))
+        }.sorted { a, b in
+            let lhs = library.films[a], rhs = library.films[b]
+            if lhs.id == selected { return rhs.id != selected }
+            if rhs.id == selected { return false }
+            if lhs.kind == .movie && rhs.kind != .movie { return true }
+            if rhs.kind == .movie && lhs.kind != .movie { return false }
+            return a < b
         }
-        guard !pending.isEmpty else { status = "No unchecked movie titles with a release year. Correct a title/year or retry unmatched titles."; return }
-        guard autoMediaLinks || allowLinkLookup() else { return }
+        guard !pending.isEmpty else { status = "All eligible movies have been checked. Use Retry unmatched to try again."; return }
+        if !autoMediaLinks {
+            guard allowLinkLookup() else { return }
+            autoMediaLinks = true; metadataPrompted = true
+        }
         busy = true; linking = true; stopLinks = false; linksDone = 0; linksTotal = pending.count
-        status = "Finding movie database links…"
+        status = "Reading movie metadata…"
+        let token = MetadataCredentials.token()
         Task { @MainActor in
             var failure = false
-            var found = 0
-            for offset in stride(from: 0, to: pending.count, by: MediaLinkLookup.batchSize) {
+            var attached = 0
+            var suggested = 0
+            var appleUnavailable = false
+            var tmdbUnavailable = false
+            var lastAppleRequest = Date.distantPast
+            func appleSearch(_ title: String, _ year: Int?, _ id: String?, _ country: String) async -> AppleMovieMetadata? {
+                guard !stopLinks, !appleUnavailable else { return nil }
+                let delay = 3.2 - Date().timeIntervalSince(lastAppleRequest)
+                if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+                guard !stopLinks else { return nil }
+                lastAppleRequest = Date()
+                do { return try await AppleMovieLookup.lookup(title: title, year: year, itunesID: id, country: country) }
+                catch { appleUnavailable = true; return nil }
+            }
+            // Small batches limit repeated work if the app or a drive disconnects.
+            for offset in stride(from: 0, to: pending.count, by: 4) {
                 guard !stopLinks else { break }
-                let batch = Array(pending[offset..<min(offset + MediaLinkLookup.batchSize, pending.count)])
-                do {
-                    let matches = try await MediaLinkLookup.lookup(batch.map { $0.1 })
+                let batch = pending[offset..<min(offset + 4, pending.count)]
+                var prepared: [PreparedMetadata] = []
+                for index in batch {
+                    guard !stopLinks else { break }
+                    let film = library.films[index]
+                    status = "Identifying \(film.title) · \(linksDone.formatted()) / \(linksTotal.formatted())"
+                    let versions = film.versions
+                    let tags = await Task.detached(priority: .utility) { EmbeddedMovieMetadata.inspect(versions) }.value
+                    if stopLinks { break }
+                    let title = MovieMetadataMatcher.cleanedTitle(tags.title ?? film.title)
+                    let year = tags.year ?? film.year
+                    // Unknown personal clips are not sent as titles unless local
+                    // container metadata supplies movie evidence.
+                    let movieCandidate = film.kind == .movie || tags.imdbID != nil ||
+                        tags.tmdbID != nil || tags.itunesID != nil || (tags.title != nil && year != nil) || MovieMetadataMatcher.hasMovieFolder(film)
+                    var apple = film.appleMetadata
+                    var tmdb = film.tmdbMetadata
+                    if movieCandidate && !tags.conflicting && (MovieMetadataMatcher.plausibleTitle(title) || tags.itunesID != nil) {
+                        if apple == nil {
+                            apple = await appleSearch(title, year, tags.itunesID, "US")
+                            if apple == nil && !appleUnavailable && tags.itunesID == nil {
+                                apple = await appleSearch(title, year, nil, "DE")
+                            }
+                        }
+                        if apple == nil, tmdb == nil, let token, !tmdbUnavailable, !stopLinks {
+                            do { tmdb = try await TMDbMovieLookup.lookup(title: title, year: year, token: token) }
+                            catch { tmdbUnavailable = true }
+                        }
+                    }
+                    if stopLinks { break }
                     var next = library
-                    for (entry, candidates) in zip(batch, matches) {
-                        next.films[entry.0].externalMatches = candidates
-                        if !candidates.isEmpty { found += 1 }
+                    next.films[index].embeddedMetadata = tags
+                    next.films[index].appleMetadata = apple
+                    next.films[index].tmdbMetadata = tmdb
+                    if movieCandidate, let input = MovieMetadataMatcher.input(film: film, tags: tags, apple: apple, tmdbMetadata: tmdb) {
+                        prepared.append(PreparedMetadata(index: index, tags: tags, apple: apple, tmdb: tmdb, input: input))
+                    } else {
+                        next.films[index].externalMatches = []
+                        next.films[index].metadataRevision = MovieMetadataMatcher.revision
+                        linksDone += 1
                     }
                     guard persist(next) else { failure = true; break }
-                    linksDone += batch.count
-                    status = "Finding links: \(linksDone.formatted()) / \(linksTotal.formatted()) checked · \(found.formatted()) with suggestions."
-                    if !stopLinks && linksDone < linksTotal {
-                        try await Task.sleep(nanoseconds: 1_000_000_000)
-                    }
-                } catch {
-                    status = "Link lookup paused: " + error.localizedDescription
-                    failure = true; break
                 }
+                if failure { break }
+                if !prepared.isEmpty {
+                    do {
+                        let found = try await MediaLinkLookup.lookup(prepared.map(\.input))
+                        var next = library
+                        for (entry, candidates) in zip(prepared, found) {
+                            var choices = candidates
+                            // Authorized TMDb's external-ID mapping is useful
+                            // even when Wikidata has not indexed that title yet.
+                            if choices.isEmpty, let tmdb = entry.tmdb,
+                               let imdb = tmdb.imdbID, entry.input.imdbID == imdb {
+                                choices = [MediaLinkLookup.tmdbMatch(imdb: imdb, movie: tmdb)]
+                            }
+                            if MovieMetadataMatcher.apply(film: &next.films[entry.index], matches: choices,
+                                                          input: entry.input, tags: entry.tags, apple: entry.apple) { attached += 1 }
+                            else if !choices.isEmpty && next.films[entry.index].imdbID == nil { suggested += 1 }
+                            linksDone += 1
+                        }
+                        guard persist(next) else { failure = true; break }
+                    } catch {
+                        status = "Metadata matching paused: " + error.localizedDescription
+                        failure = true; break
+                    }
+                }
+                status = "\(linksDone.formatted()) / \(linksTotal.formatted()) checked · \(attached.formatted()) matched automatically · \(suggested.formatted()) to review"
+                if !stopLinks && !failure { try? await Task.sleep(nanoseconds: 1_000_000_000) }
             }
             if !failure {
-                status = stopLinks ? "Link lookup paused. Choose Find media links to continue unchecked titles." :
-                    "Link lookup complete. \(found.formatted()) of \(linksDone.formatted()) checked titles have suggestions."
+                status = stopLinks ? "Matching paused. Match metadata resumes unchecked titles." :
+                    "Metadata matching finished · \(attached.formatted()) automatic identities · \(suggested.formatted()) to review."
+                if appleUnavailable { status += " Apple service unavailable; retry unmatched later." }
+                if tmdbUnavailable { status += " TMDb fallback unavailable; check token." }
             }
             busy = false; linking = false; stopLinks = false
         }
     }
+
     private var metadataControls: some View {
-        HStack {
-            Button { startLinkLookup() } label: { Label("Find media links", systemImage: "link") }
-                .disabled(busy || loadFailed || !loaded || library.films.isEmpty)
-            Button("Retry unmatched") { startLinkLookup(retryUnmatched: true) }
-                .disabled(busy || loadFailed || !loaded || library.films.isEmpty)
-            Toggle("Find links after indexing", isOn: Binding(
-                get: { autoMediaLinks },
-                set: { value in if !value || allowLinkLookup() { autoMediaLinks = value } }
-            )).toggleStyle(.checkbox).disabled(busy)
-            Spacer()
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Button { startLinkLookup() } label: { Label("Match metadata", systemImage: "sparkles") }
+                    .disabled(busy || loadFailed || !loaded || library.films.isEmpty)
+                Button("Retry unmatched") { startLinkLookup(retryUnmatched: true) }
+                    .disabled(busy || loadFailed || !loaded || library.films.isEmpty)
+                Toggle("Automatic matching", isOn: Binding(
+                    get: { autoMediaLinks },
+                    set: { value in
+                        if !value { autoMediaLinks = false }
+                        else if allowLinkLookup() { autoMediaLinks = true; metadataPrompted = true; startLinkLookup() }
+                    }
+                )).toggleStyle(.checkbox).disabled(busy)
+                Button("TMDb token…") {
+                    if let message = MetadataCredentials.configure() { status = message }
+                }.disabled(busy)
+                Spacer()
+            }
             if linking {
-                ProgressView(value: Double(linksDone), total: Double(max(1, linksTotal))).frame(maxWidth: 140)
-                Text("\(linksDone)/\(linksTotal)").font(.caption.monospacedDigit())
-                Button(stopLinks ? "Pausing…" : "Pause links") { stopLinks = true }.disabled(stopLinks)
+                HStack {
+                    ProgressView(value: Double(linksDone), total: Double(max(1, linksTotal)))
+                    Text("\(linksDone)/\(linksTotal)").font(.caption.monospacedDigit())
+                    Button(stopLinks ? "Pausing…" : "Pause matching") { stopLinks = true }.disabled(stopLinks)
+                }
             }
         }
     }
@@ -438,11 +545,11 @@ struct MoviesView: View {
                         if let index = library.films.firstIndex(where: { $0.id == edited.id }) {
                             var next = library; next.films[index] = edited; persist(next)
                         }
-                    }.id(film.id).disabled(busy || loadFailed)
+                    }.id(film.id.uuidString + "|" + (film.year.map(String.init) ?? "")).disabled(busy || loadFailed)
                 } else {
                     Spacer()
                     Text("No film selected").font(.title2).foregroundStyle(.secondary).frame(maxWidth: .infinity)
-                    Text("Index connected drives or selected folders. MIND reads video filenames and file sizes only.").foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                    Text("Index connected drives or selected folders. Index filenames and file sizes, then identify movies using read-only metadata.").foregroundStyle(.secondary).frame(maxWidth: .infinity)
                     Spacer()
                 }
                 Text("Information courtesy of IMDb (https://www.imdb.com). Used with permission. Local personal-use imports only.")
@@ -463,7 +570,7 @@ struct MoviesView: View {
                 if let job = library.indexJob {
                     updateScanDisplay(job)
                     status = "An unfinished indexing job was saved. Resume indexing to continue."
-                }
+                } else { offerAutomaticMetadata() }
             }
             catch { loadFailed = true; status = "Library could not be read; editing disabled to protect the existing file. \(error.localizedDescription)" }
         }
@@ -521,6 +628,11 @@ struct FilmEditor: View {
         if next.title != clean || next.year != parsed {
             next.candidates = []
             next.externalMatches = nil
+            next.embeddedMetadata = nil
+            next.appleMetadata = nil
+            next.tmdbMetadata = nil
+            next.metadataRevision = nil
+            next.identitySource = nil
             next.imdbID = nil
             next.ratings = []
             next.tags = []
@@ -562,7 +674,7 @@ struct FilmEditor: View {
                     }
                     Button("Cancel", role: .cancel) {}
                 } message: { Text("Existing scores, curation tags and the IMDb identity will be cleared to prevent misattribution. Video files will not be modified.") }
-                if let id = film.imdbID { Link("Verified by you: \(id)", destination: URL(string: "https://www.imdb.com/title/\(id)/")!) }
+                if let id = film.imdbID { Link((film.identitySource ?? "Verified by you") + ": " + id, destination: URL(string: "https://www.imdb.com/title/\(id)/")!) }
                 if !film.candidates.isEmpty {
                     GroupBox("Suggested IMDb identities — confirm before assigning ratings") {
                         ForEach(film.candidates) { match in
