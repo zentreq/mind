@@ -21,12 +21,16 @@ struct MoviesView: View {
     @State private var driveNotices: [String] = []
     @State private var scanControl: MovieScanControl?
     @State private var stopping = false
-    @State private var scanGeneration = UUID()
     @State private var activeSource: String?
     @State private var scanTotal = 0
     @State private var scanFinished = 0
     @State private var scanCurrent = MovieScanProgressDisplay()
     @State private var scanSummaries: [ScanSummary] = []
+    @AppStorage("mind.autoMediaLinks") private var autoMediaLinks = false
+    @State private var linking = false
+    @State private var stopLinks = false
+    @State private var linksDone = 0
+    @State private var linksTotal = 0
 
     private var filtered: [Film] {
         library.films.filter { film in
@@ -61,7 +65,7 @@ struct MoviesView: View {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Reset the movie index?"
-        alert.informativeText = "This clears every indexed location, confirmed identity, rating and curation tag from the current catalog. It never removes your media files or changes storage settings. You can save the current catalog as a local backup first."
+        alert.informativeText = "This clears every indexed location, any pending scan checkpoint, confirmed identity, rating and curation tag from the current catalog. It never removes your media files or changes storage settings. You can save the current catalog as a local backup first."
         alert.addButton(withTitle: "Back up and reset")
         alert.addButton(withTitle: "Delete index")
         alert.addButton(withTitle: "Cancel")
@@ -116,7 +120,7 @@ struct MoviesView: View {
         let warning: Bool
     }
     private func selectFolders() {
-        guard !busy, !loadFailed, loaded else { return }
+        guard !busy, !loadFailed, loaded, library.indexJob == nil else { return }
         let panel = NSOpenPanel()
         panel.title = "Select one or more movie folders or drives"
         panel.canChooseDirectories = true
@@ -126,7 +130,7 @@ struct MoviesView: View {
         startScan(panel.urls.map { MovieScanSource(folder: $0) })
     }
     private func selectDrives() {
-        guard !busy, !loadFailed, loaded else { return }
+        guard !busy, !loadFailed, loaded, library.indexJob == nil else { return }
         busy = true; status = "Discovering mounted external drives and NAS shares…"
         let overrides = UserDefaults.standard.dictionary(forKey: "mind.roles") as? [String: String] ?? [:]
         DispatchQueue.global(qos: .userInitiated).async {
@@ -140,64 +144,164 @@ struct MoviesView: View {
         }
     }
     private func startScan(_ selectedSources: [MovieScanSource]) {
-        guard !busy, !loadFailed, loaded else { return }
-        let sources = MovieScanSource.unique(selectedSources)
-        guard !sources.isEmpty else { return }
+        guard !busy, !loadFailed, loaded, library.indexJob == nil else { return }
+        let job = MovieIndexJob(sources: selectedSources)
+        guard !job.sources.isEmpty else { return }
+        var next = library
+        next.indexJob = job
+        guard persist(next) else { return }
+        resumeScan()
+    }
+    private func updateScanDisplay(_ job: MovieIndexJob) {
+        scanTotal = job.sources.count
+        scanFinished = job.finished
+        scanSummaries = job.sources.compactMap { state in
+            guard state.cursor != nil || state.lastError != nil else { return nil }
+            let count = state.cursor?.videos ?? 0
+            let errors = state.cursor?.unreadable ?? 0
+            let suffix = state.lastError.map { " · " + $0 } ?? (state.complete ? " · complete" : " · checkpoint saved")
+            return ScanSummary(id: state.id, text: "\(state.source.name): \(count.formatted()) videos · \(errors.formatted()) unreadable" + suffix,
+                               warning: errors > 0 || state.lastError != nil || !state.complete)
+        }
+    }
+    private func discardScan() {
+        guard !busy, library.indexJob != nil, !loadFailed else { return }
+        let alert = NSAlert()
+        alert.messageText = "Discard the unfinished indexing job?"
+        alert.informativeText = "The saved resume position will be removed. Already indexed files, ratings and curation tags remain. The next index will start from the beginning of its selected locations."
+        alert.addButton(withTitle: "Discard resume position")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        var next = library; next.indexJob = nil
+        if persist(next) {
+            scanSummaries = []; scanTotal = 0; scanFinished = 0
+            status = "Resume position discarded. Existing catalog retained."
+        }
+    }
+    private func resumeScan() {
+        guard !busy, !loadFailed, loaded, let initial = library.indexJob else { return }
         let control = MovieScanControl()
-        let generation = UUID()
-        scanGeneration = generation
-        scanControl = control; stopping = false
-        scanTotal = sources.count; scanFinished = 0
-        scanSummaries = []; scanCurrent = MovieScanProgressDisplay()
+        scanControl = control
+        stopping = false
         busy = true
+        updateScanDisplay(initial)
         Task { @MainActor in
-            var videos = 0
-            var unreadable = 0
-            var failures = 0
-            var started = 0
-            var saveFailed = false
-            for source in sources {
-                guard !control.isCancelled else { break }
-                started += 1
-                activeSource = source.id
-                scanCurrent = MovieScanProgressDisplay()
-                status = "Indexing \(source.name) (\(started) of \(sources.count))…"
-                let result = await Task.detached(priority: .utility) {
-                    Result {
-                        try source.validateMountedRoot()
-                        return try MovieScanner.scan(folder: source.folder, control: control) { progress in
-                            DispatchQueue.main.async {
-                                guard scanGeneration == generation, activeSource == source.id else { return }
-                                scanCurrent = MovieScanProgressDisplay(visited: progress.visited, videos: progress.videos, unreadable: progress.unreadable)
-                            }
+            var failureSaving = false
+            for index in initial.sources.indices {
+                guard !control.isCancelled, !failureSaving, let state = library.indexJob?.sources[index] else { break }
+                if state.complete { continue }
+                activeSource = state.id
+                scanCurrent = MovieScanProgressDisplay(visited: state.cursor?.visited ?? 0, videos: state.cursor?.videos ?? 0, unreadable: state.cursor?.unreadable ?? 0)
+                status = "Indexing \(state.source.name) · \(scanFinished) of \(scanTotal) sources complete…"
+                let walker = MovieIndexWalker(source: state.source, cursor: state.cursor)
+                while !control.isCancelled {
+                    do {
+                        let batch = try await walker.nextBatch(control: control)
+                        var next = library
+                        next.merge(batch.files)
+                        guard var job = next.indexJob else { failureSaving = true; break }
+                        job.sources[index].cursor = batch.cursor
+                        job.sources[index].lastError = nil
+                        next.indexJob = job
+                        // Atomic catalog + resume token: never advance the
+                        // checkpoint without saving all files from its batch.
+                        guard persist(next) else { failureSaving = true; break }
+                        scanCurrent = MovieScanProgressDisplay(visited: batch.cursor.visited, videos: batch.cursor.videos, unreadable: batch.cursor.unreadable)
+                        updateScanDisplay(job)
+                        if selected == nil { selected = library.films.first?.id }
+                        if batch.cursor.isComplete { break }
+                    } catch {
+                        var next = library
+                        if var job = next.indexJob {
+                            job.sources[index].lastError = error.localizedDescription
+                            next.indexJob = job
+                            if persist(next) { updateScanDisplay(job) } else { failureSaving = true }
                         }
+                        break
                     }
-                }.value
-                activeSource = nil
-                switch result {
-                case .success(let found):
-                    var next = library
-                    next.merge(found.files)
-                    // Checkpoint every completed or cooperatively cancelled source.
-                    guard persist(next) else { saveFailed = true; break }
-                    videos += found.files.count
-                    unreadable += found.unreadable
-                    scanSummaries.append(ScanSummary(id: source.id,
-                        text: "\(source.name): \(found.files.count.formatted()) videos · \(found.unreadable.formatted()) unreadable" + (found.cancelled ? " · partial, saved" : " · saved"),
-                        warning: found.unreadable > 0 || found.cancelled))
-                    if !found.cancelled { scanFinished += 1 }
-                    if selected == nil { selected = library.films.first?.id }
-                case .failure(let error):
-                    failures += 1
-                    scanFinished += 1
-                    scanSummaries.append(ScanSummary(id: source.id, text: "\(source.name): \(error.localizedDescription)", warning: true))
                 }
-                if saveFailed || control.isCancelled { break }
+                activeSource = nil
+            }
+            if !failureSaving, let job = library.indexJob {
+                if job.complete {
+                    var next = library; next.indexJob = nil
+                    if persist(next) {
+                        status = "Indexing finished. \(job.videos.formatted()) videos encountered · \(job.unreadable.formatted()) unreadable."
+                    }
+                } else {
+                    status = control.isCancelled ? "Paused. Checkpoint saved; Resume indexing continues from here." : "Some sources remain unfinished. Reconnect any offline drives, then Resume indexing."
+                }
             }
             scanControl = nil; activeSource = nil; busy = false; stopping = false
-            if !saveFailed {
-                let prefix = control.isCancelled ? "Stopped; saved results retained." : "Indexing finished."
-                status = "\(prefix) \(videos.formatted()) videos encountered · \(unreadable.formatted()) unreadable entries · \(failures) failed sources. Groups are provisional."
+            if !failureSaving, library.indexJob == nil, autoMediaLinks { startLinkLookup() }
+        }
+    }
+    private func allowLinkLookup() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Find movie links using Wikidata?"
+        alert.informativeText = "MIND sends inferred movie titles and release years (or confirmed IMDb IDs) to the public Wikidata query service. No full paths, file contents or storage information are sent. Results are saved locally as suggestions. No account or API key is required."
+        alert.addButton(withTitle: "Allow lookup")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+    private func startLinkLookup(retryUnmatched: Bool = false) {
+        guard !busy, loaded, !loadFailed else { return }
+        let pending = library.films.indices.compactMap { index -> (Int, MediaLinkLookup.Input)? in
+            let film = library.films[index]
+            guard film.externalMatches == nil || (retryUnmatched && film.externalMatches?.isEmpty == true),
+                  let input = MediaLinkLookup.Input(film: film) else { return nil }
+            return (index, input)
+        }
+        guard !pending.isEmpty else { status = "No unchecked movie titles with a release year. Correct a title/year or retry unmatched titles."; return }
+        guard autoMediaLinks || allowLinkLookup() else { return }
+        busy = true; linking = true; stopLinks = false; linksDone = 0; linksTotal = pending.count
+        status = "Finding movie database links…"
+        Task { @MainActor in
+            var failure = false
+            var found = 0
+            for offset in stride(from: 0, to: pending.count, by: MediaLinkLookup.batchSize) {
+                guard !stopLinks else { break }
+                let batch = Array(pending[offset..<min(offset + MediaLinkLookup.batchSize, pending.count)])
+                do {
+                    let matches = try await MediaLinkLookup.lookup(batch.map { $0.1 })
+                    var next = library
+                    for (entry, candidates) in zip(batch, matches) {
+                        next.films[entry.0].externalMatches = candidates
+                        if !candidates.isEmpty { found += 1 }
+                    }
+                    guard persist(next) else { failure = true; break }
+                    linksDone += batch.count
+                    status = "Finding links: \(linksDone.formatted()) / \(linksTotal.formatted()) checked · \(found.formatted()) with suggestions."
+                    if !stopLinks && linksDone < linksTotal {
+                        try await Task.sleep(nanoseconds: 1_000_000_000)
+                    }
+                } catch {
+                    status = "Link lookup paused: " + error.localizedDescription
+                    failure = true; break
+                }
+            }
+            if !failure {
+                status = stopLinks ? "Link lookup paused. Choose Find media links to continue unchecked titles." :
+                    "Link lookup complete. \(found.formatted()) of \(linksDone.formatted()) checked titles have suggestions."
+            }
+            busy = false; linking = false; stopLinks = false
+        }
+    }
+    private var metadataControls: some View {
+        HStack {
+            Button { startLinkLookup() } label: { Label("Find media links", systemImage: "link") }
+                .disabled(busy || loadFailed || !loaded || library.films.isEmpty)
+            Button("Retry unmatched") { startLinkLookup(retryUnmatched: true) }
+                .disabled(busy || loadFailed || !loaded || library.films.isEmpty)
+            Toggle("Find links after indexing", isOn: Binding(
+                get: { autoMediaLinks },
+                set: { value in if !value || allowLinkLookup() { autoMediaLinks = value } }
+            )).toggleStyle(.checkbox).disabled(busy)
+            Spacer()
+            if linking {
+                ProgressView(value: Double(linksDone), total: Double(max(1, linksTotal))).frame(maxWidth: 140)
+                Text("\(linksDone)/\(linksTotal)").font(.caption.monospacedDigit())
+                Button(stopLinks ? "Pausing…" : "Pause links") { stopLinks = true }.disabled(stopLinks)
             }
         }
     }
@@ -290,23 +394,32 @@ struct MoviesView: View {
         } detail: {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Button(action: selectDrives) { Label("Index drives", systemImage: "externaldrive.badge.plus") }.disabled(busy || loadFailed || !loaded)
-                    Button(action: selectFolders) { Label("Index folders", systemImage: "folder.badge.plus") }.disabled(busy || loadFailed || !loaded)
+                    Button(action: selectDrives) { Label("Index drives", systemImage: "externaldrive.badge.plus") }.disabled(busy || loadFailed || !loaded || library.indexJob != nil)
+                    Button(action: selectFolders) { Label("Index folders", systemImage: "folder.badge.plus") }.disabled(busy || loadFailed || !loaded || library.indexJob != nil)
                     Button(action: importIMDb) { Label("Import IMDb", systemImage: "tray.and.arrow.down") }.disabled(busy || loadFailed || library.films.isEmpty)
                     Button(action: importCuration) { Label("Import curation", systemImage: "list.bullet.rectangle") }.disabled(busy || loadFailed || library.films.isEmpty)
                     Link("IMDb datasets", destination: URL(string: "https://developer.imdb.com/non-commercial-datasets/")!)
                     Spacer()
                     if busy { ProgressView().controlSize(.small) }
                 }
+                metadataControls
                 Text(status).font(.caption).foregroundStyle(.secondary)
                 if let control = scanControl {
                     HStack {
                         ProgressView(value: Double(scanFinished), total: Double(max(1, scanTotal)))
                         Text("\(scanFinished)/\(scanTotal) sources").font(.caption.monospacedDigit())
-                        Button(stopping ? "Stopping…" : "Stop") { stopping = true; control.cancel() }.disabled(stopping)
+                        Button(stopping ? "Pausing…" : "Pause") { stopping = true; control.cancel() }.disabled(stopping)
                     }
                     Text("\(scanCurrent.visited.formatted()) entries checked · \(scanCurrent.videos.formatted()) videos · \(scanCurrent.unreadable.formatted()) unreadable (current source)")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                if library.indexJob != nil && scanControl == nil {
+                    HStack {
+                        Button(action: resumeScan) { Label("Resume indexing", systemImage: "play.fill") }
+                            .disabled(busy || loadFailed)
+                        Button("Discard resume position…", action: discardScan).disabled(busy || loadFailed)
+                        Text("\(scanFinished) of \(scanTotal) sources complete").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 if !scanSummaries.isEmpty {
                     DisclosureGroup("Source results (\(scanSummaries.count))") {
@@ -345,7 +458,13 @@ struct MoviesView: View {
         .task {
             guard !loaded else { return }
             loaded = true
-            do { library = try MovieLibrary.load(); selected = library.films.first?.id }
+            do {
+                library = try MovieLibrary.load(); selected = library.films.first?.id
+                if let job = library.indexJob {
+                    updateScanDisplay(job)
+                    status = "An unfinished indexing job was saved. Resume indexing to continue."
+                }
+            }
             catch { loadFailed = true; status = "Library could not be read; editing disabled to protect the existing file. \(error.localizedDescription)" }
         }
     }
@@ -401,6 +520,7 @@ struct FilmEditor: View {
         var next = film
         if next.title != clean || next.year != parsed {
             next.candidates = []
+            next.externalMatches = nil
             next.imdbID = nil
             next.ratings = []
             next.tags = []
@@ -457,6 +577,7 @@ struct FilmEditor: View {
                         }
                     }
                 }
+                MediaLinkSuggestions(film: film, save: save)
                 GroupBox("Public reception") {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(RatingSource.allCases) { kind in

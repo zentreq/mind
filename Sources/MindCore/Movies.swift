@@ -168,7 +168,7 @@ public enum CatalogGrouping: String, CaseIterable, Identifiable {
     }
 }
 
-public struct MediaVersion: Codable, Equatable, Identifiable {
+public struct MediaVersion: Codable, Equatable, Identifiable, Sendable {
     public var id: String { path }
     public let path: String
     public let bytes: Int64
@@ -184,6 +184,9 @@ public struct FilmMatch: Codable, Equatable, Identifiable {
     public let title: String
     public let year: Int
     public var rating: FilmRating?
+    public init(imdbID: String, title: String, year: Int, rating: FilmRating? = nil) {
+        self.imdbID = imdbID; self.title = title; self.year = year; self.rating = rating
+    }
 }
 public struct Film: Codable, Equatable, Identifiable {
     public let id: UUID
@@ -194,6 +197,8 @@ public struct Film: Codable, Equatable, Identifiable {
     public var ratings: [FilmRating]
     public var tags: [CurationTag]
     public var candidates: [FilmMatch]
+    /// nil = not looked up, [] = checked without a match.
+    public var externalMatches: [ExternalFilmMatch]?
     public var kindOverride: MediaKind?
     public var kind: MediaKind { kindOverride ?? inferredKind }
     public var catalogTitle: String {
@@ -236,6 +241,7 @@ public struct Film: Codable, Equatable, Identifiable {
     }
     public mutating func accept(_ match: FilmMatch) {
         if imdbID != match.imdbID { ratings.removeAll { $0.source == .imdb } }
+        if let matches = externalMatches, !matches.contains(where: { $0.imdbID == match.imdbID }) { externalMatches = nil }
         imdbID = match.imdbID
         if let rating = match.rating { setRating(rating) }
         candidates = []
@@ -271,6 +277,7 @@ public enum MovieIdentity {
 
 public struct MovieLibrary: Codable, Equatable {
     public var films: [Film] = []
+    public var indexJob: MovieIndexJob?
     public init() {}
     public mutating func merge(_ files: [MediaVersion]) {
         var pathIndex: [String: (Int, Int)] = [:]
@@ -348,7 +355,7 @@ public final class MovieScanControl: @unchecked Sendable {
     public var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
 }
 
-public struct MovieScanSource: Identifiable, Equatable {
+public struct MovieScanSource: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public let name: String
     public let folder: URL
@@ -404,9 +411,10 @@ public struct MovieScanSource: Identifiable, Equatable {
 }
 
 public enum MovieScanner {
+    public static let videoExtensions = Set(["mkv", "mp4", "m4v", "mov", "avi", "m2ts", "ts", "webm", "mpg", "mpeg", "wmv", "mts", "vob", "mxf", "flv", "asf", "divx", "ogv"])
     public static func scan(folder: URL, control: MovieScanControl = MovieScanControl(),
                             progress: ((MovieScanProgress) -> Void)? = nil) throws -> MovieScanResult {
-        let extensions = Set(["mkv", "mp4", "m4v", "mov", "avi", "m2ts", "ts", "webm", "mpg", "mpeg", "wmv", "mts", "vob", "mxf", "flv", "asf", "divx", "ogv"])
+        let extensions = videoExtensions
         let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .volumeURLKey]
         let folder = folder.standardizedFileURL
         guard folder.path != "/", folder.path != "/Volumes", !folder.path.hasPrefix("/System/"), folder.path != "/System" else {

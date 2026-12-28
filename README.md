@@ -2,6 +2,13 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.7.0 — Resume indexing and automatic movie links
+
+- **Pause / Resume indexing** saves the ordered source queue, directory cursor, counters and indexed records atomically. Checkpoints are written after up to 3,000 entries or roughly five seconds of traversal, and when pausing. Reopening MIND or reconnecting an unavailable source lets you continue from the last saved position rather than repeat completed sources or directories. A slow filesystem operation can delay pause/checkpoints; if the directory tree changes while paused, run a fresh index to discover new or moved entries before the cursor. Discarding a resume position retains indexed records. Reset index also clears the pending job.
+- Older catalogs load without migration; a scan started on an older version has no durable cursor to restore.
+- **Find media links** locates IMDb, TMDb, Rotten Tomatoes and Letterboxd IDs through public Wikidata statements. Optional **Find links after indexing** starts the pass automatically after a successful index. A one-time or per-pass opt-in sends candidate movie titles/years or confirmed IMDb IDs, never full paths or file contents. Batches and empty results are cached in the local catalog; pause and continue without requesting already checked titles, or retry unmatched titles.
+- Matching uses exact English/German labels and aliases with the release year, or an already confirmed IMDb ID. Incorrect or incomplete matches remain possible; candidates must be confirmed before attaching the IMDb identity. TV series, clips and unknown items are excluded. This discovers links, not live ratings; IMDb ratings still use official local dataset import and other ratings require authorized data or manual entries.
+
 ## v0.6.3 — Fix macOS package assembly
 
 - Fixed the order of the macOS `lipo` architecture-check arguments for both the bundled VDF executable and CI. The previous build downloaded the correct, verified engine but stopped at this check before copying VDF into MIND.
