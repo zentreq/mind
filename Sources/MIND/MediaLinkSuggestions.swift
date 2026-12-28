@@ -3,6 +3,7 @@ import MindCore
 
 struct MediaLinkSuggestions: View {
     let film: Film
+    let editingLocked: Bool
     let save: (Film) -> Void
 
     private var matches: [ExternalFilmMatch] {
@@ -95,7 +96,7 @@ struct MediaLinkSuggestions: View {
                                 Text(match.imdbID).font(.callout.monospaced())
                                 if let year = match.releaseYear { Text(String(year)).foregroundStyle(.secondary) }
                                 Spacer()
-                                if film.imdbID == nil { Button("Confirm identity") { confirm(match) } }
+                                if film.imdbID == nil { Button("Confirm identity") { confirm(match) }.disabled(editingLocked) }
                             }
                             HStack(spacing: 10) {
                                 ForEach(match.links) { link in Link(link.id, destination: link.url) }

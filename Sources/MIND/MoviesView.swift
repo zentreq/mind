@@ -10,7 +10,20 @@ struct MoviesView: View {
     @State private var kindFilter: MediaKind?
     @State private var formatFilter: String?
     @State private var largestFirst = false
-    @State private var busy = false
+    @State private var exclusiveBusy = false
+    @State private var discoveringDrives = false
+    @State private var indexStatus = ""
+    @State private var matchingStatus = ""
+    @AppStorage("mind.metadataPausedV3") private var matchingPaused = false
+    @AppStorage("mind.autoIMDbRatings") private var autoIMDbRatings = false
+    @State private var imdbRatingsIndex: IMDbRatingIndex?
+    @State private var ratingsLoading = false
+    @State private var ratingsStatus = ""
+    // Imports and destructive catalog operations remain exclusive. Indexing and
+    // matching can run together, committing fresh snapshots on the main actor.
+    private var busy: Bool { exclusiveBusy || discoveringDrives || showDrivePicker || scanControl != nil || linking || ratingsLoading }
+    private var indexLocked: Bool { exclusiveBusy || discoveringDrives || scanControl != nil || showDrivePicker }
+    private var matchingLocked: Bool { exclusiveBusy || linking }
     @State private var status = "Select a movie folder to index."
     @State private var loadFailed = false
     @State private var loaded = false
@@ -81,6 +94,8 @@ struct MoviesView: View {
             scanFinished = 0
             scanTotal = 0
             scanCurrent = MovieScanProgressDisplay()
+            indexStatus = ""; matchingStatus = ""
+            linksDone = 0; linksTotal = 0
             search = ""
             kindFilter = nil
             formatFilter = nil
@@ -121,7 +136,7 @@ struct MoviesView: View {
         let warning: Bool
     }
     private func selectFolders() {
-        guard !busy, !loadFailed, loaded, library.indexJob == nil else { return }
+        guard !indexLocked, !loadFailed, loaded, library.indexJob == nil else { return }
         let panel = NSOpenPanel()
         panel.title = "Select one or more movie folders or drives"
         panel.canChooseDirectories = true
@@ -131,21 +146,21 @@ struct MoviesView: View {
         startScan(panel.urls.map { MovieScanSource(folder: $0) })
     }
     private func selectDrives() {
-        guard !busy, !loadFailed, loaded, library.indexJob == nil else { return }
-        busy = true; status = "Discovering mounted external drives and NAS shares…"
+        guard !indexLocked, !loadFailed, loaded, library.indexJob == nil else { return }
+        discoveringDrives = true; indexStatus = "Discovering mounted external drives and NAS shares…"
         let overrides = UserDefaults.standard.dictionary(forKey: "mind.roles") as? [String: String] ?? [:]
         DispatchQueue.global(qos: .userInitiated).async {
             let discovery = Inventory.discover()
             let sources = MovieScanSource.drives(from: discovery.items, roleOverrides: overrides)
             DispatchQueue.main.async {
                 driveSources = sources; driveNotices = discovery.notices
-                busy = false; status = "Choose drives to index."
+                discoveringDrives = false; indexStatus = "Choose drives to index."
                 showDrivePicker = true
             }
         }
     }
     private func startScan(_ selectedSources: [MovieScanSource]) {
-        guard !busy, !loadFailed, loaded, library.indexJob == nil else { return }
+        guard !indexLocked, !loadFailed, loaded, library.indexJob == nil else { return }
         let job = MovieIndexJob(sources: selectedSources)
         guard !job.sources.isEmpty else { return }
         var next = library
@@ -166,7 +181,7 @@ struct MoviesView: View {
         }
     }
     private func discardScan() {
-        guard !busy, library.indexJob != nil, !loadFailed else { return }
+        guard !indexLocked, library.indexJob != nil, !loadFailed else { return }
         let alert = NSAlert()
         alert.messageText = "Discard the unfinished indexing job?"
         alert.informativeText = "The saved resume position will be removed. Already indexed files, ratings and curation tags remain. The next index will start from the beginning of its selected locations."
@@ -176,16 +191,17 @@ struct MoviesView: View {
         var next = library; next.indexJob = nil
         if persist(next) {
             scanSummaries = []; scanTotal = 0; scanFinished = 0
-            status = "Resume position discarded. Existing catalog retained."
+            indexStatus = "Resume position discarded. Existing catalog retained."
         }
     }
     private func resumeScan() {
-        guard !busy, !loadFailed, loaded, let initial = library.indexJob else { return }
+        guard !indexLocked, !loadFailed, loaded, let initial = library.indexJob else { return }
         let control = MovieScanControl()
         scanControl = control
         stopping = false
-        busy = true
+        status = ""
         updateScanDisplay(initial)
+        if autoMediaLinks && !matchingPaused { startLinkLookup() }
         Task { @MainActor in
             var failureSaving = false
             for index in initial.sources.indices {
@@ -193,7 +209,7 @@ struct MoviesView: View {
                 if state.complete { continue }
                 activeSource = state.id
                 scanCurrent = MovieScanProgressDisplay(visited: state.cursor?.visited ?? 0, videos: state.cursor?.videos ?? 0, unreadable: state.cursor?.unreadable ?? 0)
-                status = "Indexing \(state.source.name) · \(scanFinished) of \(scanTotal) sources complete…"
+                indexStatus = "Indexing \(state.source.name) · \(scanFinished) of \(scanTotal) sources complete…"
                 let walker = MovieIndexWalker(source: state.source, cursor: state.cursor)
                 while !control.isCancelled {
                     do {
@@ -210,6 +226,8 @@ struct MoviesView: View {
                         scanCurrent = MovieScanProgressDisplay(visited: batch.cursor.visited, videos: batch.cursor.videos, unreadable: batch.cursor.unreadable)
                         updateScanDisplay(job)
                         if selected == nil { selected = library.films.first?.id }
+                        // Start on the first discovered movies, not at end of the scan.
+                        if autoMediaLinks && !matchingPaused && !linking { startLinkLookup() }
                         if batch.cursor.isComplete { break }
                     } catch {
                         var next = library
@@ -227,13 +245,14 @@ struct MoviesView: View {
                 if job.complete {
                     var next = library; next.indexJob = nil
                     if persist(next) {
-                        status = "Indexing finished. \(job.videos.formatted()) videos encountered · \(job.unreadable.formatted()) unreadable."
+                        indexStatus = "Indexing finished. \(job.videos.formatted()) videos encountered · \(job.unreadable.formatted()) unreadable."
                     }
                 } else {
-                    status = control.isCancelled ? "Paused. Checkpoint saved; Resume indexing continues from here." : "Some sources remain unfinished. Reconnect any offline drives, then Resume indexing."
+                    indexStatus = control.isCancelled ? "Paused. Checkpoint saved; Resume indexing continues from here." : "Some sources remain unfinished. Reconnect any offline drives, then Resume indexing."
                 }
             }
-            scanControl = nil; activeSource = nil; busy = false; stopping = false
+            scanControl = nil; activeSource = nil; stopping = false
+            if failureSaving { indexStatus = "Indexing paused: catalog save failed. Resume to retry." }
             if !failureSaving, library.indexJob == nil { offerAutomaticMetadata() }
         }
     }
@@ -247,7 +266,7 @@ struct MoviesView: View {
     }
 
     private func offerAutomaticMetadata() {
-        guard !busy, loaded, !loadFailed, !library.films.isEmpty else { return }
+        guard !matchingLocked, loaded, !loadFailed, !library.films.isEmpty, !matchingPaused else { return }
         if autoMediaLinks { startLinkLookup(); return }
         guard !metadataPrompted else { return }
         metadataPrompted = true
@@ -255,7 +274,7 @@ struct MoviesView: View {
     }
 
     private struct PreparedMetadata {
-        let index: Int
+        let work: MovieMetadataWork
         let tags: EmbeddedMovieMetadata
         let apple: AppleMovieMetadata?
         let tmdb: TMDbMovieMetadata?
@@ -263,30 +282,24 @@ struct MoviesView: View {
     }
 
     private func startLinkLookup(retryUnmatched: Bool = false) {
-        guard !busy, loaded, !loadFailed else { return }
-        let pending = library.films.indices.filter { index in
-            let film = library.films[index]
-            return film.kind != .tvSeries && film.kind != .clip &&
-                (film.metadataRevision != MovieMetadataMatcher.revision ||
-                 (retryUnmatched && (film.imdbID == nil || film.appleMetadata == nil)))
-        }.sorted { a, b in
-            let lhs = library.films[a], rhs = library.films[b]
-            if lhs.id == selected { return rhs.id != selected }
-            if rhs.id == selected { return false }
-            if lhs.kind == .movie && rhs.kind != .movie { return true }
-            if rhs.kind == .movie && lhs.kind != .movie { return false }
-            return a < b
+        guard !matchingLocked, loaded, !loadFailed else { return }
+        let pending = MovieMetadataQueue.pending(in: library, priority: selected, retryUnmatched: retryUnmatched)
+        guard !pending.isEmpty || scanControl != nil else {
+            matchingStatus = "All eligible movies have been checked. Use Retry unmatched to try again."
+            return
         }
-        guard !pending.isEmpty else { status = "All eligible movies have been checked. Use Retry unmatched to try again."; return }
         if !autoMediaLinks {
             guard allowLinkLookup() else { return }
             autoMediaLinks = true; metadataPrompted = true
         }
-        busy = true; linking = true; stopLinks = false; linksDone = 0; linksTotal = pending.count
-        status = "Reading movie metadata…"
+        matchingPaused = false
+        linking = true; stopLinks = false; linksDone = 0; linksTotal = pending.count
+        status = ""
+        matchingStatus = "Reading movie metadata…"
         let token = MetadataCredentials.token()
         Task { @MainActor in
             var failure = false
+            var checked: [UUID: MovieMetadataWork] = [:]
             var attached = 0
             var suggested = 0
             var appleUnavailable = false
@@ -301,22 +314,30 @@ struct MoviesView: View {
                 do { return try await AppleMovieLookup.lookup(title: title, year: year, itunesID: id, country: country) }
                 catch { appleUnavailable = true; return nil }
             }
-            // Small batches limit repeated work if the app or a drive disconnects.
-            for offset in stride(from: 0, to: pending.count, by: 4) {
-                guard !stopLinks else { break }
-                let batch = pending[offset..<min(offset + 4, pending.count)]
+            // Indexing may append movies or new versions while awaiting network
+            // responses. Refresh the queue before every small batch.
+            while !stopLinks && !failure {
+                let pending = MovieMetadataQueue.pending(in: library, checked: checked, priority: selected, retryUnmatched: retryUnmatched)
+                linksTotal = Set(pending).union(checked.keys).count
+                linksDone = checked.count
+                if pending.isEmpty {
+                    if scanControl != nil {
+                        matchingStatus = "Waiting for newly indexed movies…"
+                        try? await Task.sleep(nanoseconds: 750_000_000)
+                        continue
+                    }
+                    break
+                }
                 var prepared: [PreparedMetadata] = []
-                for index in batch {
-                    guard !stopLinks else { break }
-                    let film = library.films[index]
-                    status = "Identifying \(film.title) · \(linksDone.formatted()) / \(linksTotal.formatted())"
+                for id in pending.prefix(4) {
+                    guard !stopLinks, let film = library.films.first(where: { $0.id == id }) else { break }
+                    let work = MovieMetadataWork(film)
+                    matchingStatus = "Identifying \(film.title) · \(linksDone.formatted()) / \(linksTotal.formatted())"
                     let versions = film.versions
                     let tags = await Task.detached(priority: .utility) { EmbeddedMovieMetadata.inspect(versions) }.value
                     if stopLinks { break }
                     let title = MovieMetadataMatcher.cleanedTitle(tags.title ?? film.title)
                     let year = tags.year ?? film.year
-                    // Unknown personal clips are not sent as titles unless local
-                    // container metadata supplies movie evidence.
                     let movieCandidate = film.kind == .movie || tags.imdbID != nil ||
                         tags.tmdbID != nil || tags.itunesID != nil || (tags.title != nil && year != nil) || MovieMetadataMatcher.hasMovieFolder(film)
                     var apple = film.appleMetadata
@@ -334,16 +355,21 @@ struct MoviesView: View {
                         }
                     }
                     if stopLinks { break }
+                    // If the scanner added/changed a version during probing,
+                    // return this film to the queue rather than apply stale evidence.
+                    guard let index = library.films.firstIndex(where: { $0.id == work.id }),
+                          work.isCurrent(library.films[index]) else { continue }
                     var next = library
                     next.films[index].embeddedMetadata = tags
                     next.films[index].appleMetadata = apple
                     next.films[index].tmdbMetadata = tmdb
                     if movieCandidate, let input = MovieMetadataMatcher.input(film: film, tags: tags, apple: apple, tmdbMetadata: tmdb) {
-                        prepared.append(PreparedMetadata(index: index, tags: tags, apple: apple, tmdb: tmdb, input: input))
+                        prepared.append(PreparedMetadata(work: work, tags: tags, apple: apple, tmdb: tmdb, input: input))
                     } else {
                         next.films[index].externalMatches = []
                         next.films[index].metadataRevision = MovieMetadataMatcher.revision
-                        linksDone += 1
+                        imdbRatingsIndex?.apply(to: &next.films[index])
+                        checked[id] = MovieMetadataWork(next.films[index])
                     }
                     guard persist(next) else { failure = true; break }
                 }
@@ -353,34 +379,78 @@ struct MoviesView: View {
                         let found = try await MediaLinkLookup.lookup(prepared.map(\.input))
                         var next = library
                         for (entry, candidates) in zip(prepared, found) {
+                            guard let index = next.films.firstIndex(where: { $0.id == entry.work.id }),
+                                  entry.work.isCurrent(next.films[index]) else { continue }
                             var choices = candidates
-                            // Authorized TMDb's external-ID mapping is useful
-                            // even when Wikidata has not indexed that title yet.
                             if choices.isEmpty, let tmdb = entry.tmdb,
                                let imdb = tmdb.imdbID, entry.input.imdbID == imdb {
                                 choices = [MediaLinkLookup.tmdbMatch(imdb: imdb, movie: tmdb)]
                             }
-                            if MovieMetadataMatcher.apply(film: &next.films[entry.index], matches: choices,
+                            if MovieMetadataMatcher.apply(film: &next.films[index], matches: choices,
                                                           input: entry.input, tags: entry.tags, apple: entry.apple) { attached += 1 }
-                            else if !choices.isEmpty && next.films[entry.index].imdbID == nil { suggested += 1 }
-                            linksDone += 1
+                            else if !choices.isEmpty && next.films[index].imdbID == nil { suggested += 1 }
+                            imdbRatingsIndex?.apply(to: &next.films[index])
+                            checked[entry.work.id] = MovieMetadataWork(next.films[index])
                         }
                         guard persist(next) else { failure = true; break }
                     } catch {
-                        status = "Metadata matching paused: " + error.localizedDescription
+                        matchingStatus = "Metadata matching paused: " + error.localizedDescription
                         failure = true; break
                     }
                 }
-                status = "\(linksDone.formatted()) / \(linksTotal.formatted()) checked · \(attached.formatted()) matched automatically · \(suggested.formatted()) to review"
+                linksDone = checked.count
+                matchingStatus = "\(linksDone.formatted()) / \(linksTotal.formatted()) checked · \(attached.formatted()) matched automatically · \(suggested.formatted()) to review"
                 if !stopLinks && !failure { try? await Task.sleep(nanoseconds: 1_000_000_000) }
             }
             if !failure {
-                status = stopLinks ? "Matching paused. Match metadata resumes unchecked titles." :
+                matchingStatus = stopLinks ? "Matching paused. Match metadata resumes unchecked titles." :
                     "Metadata matching finished · \(attached.formatted()) automatic identities · \(suggested.formatted()) to review."
-                if appleUnavailable { status += " Apple service unavailable; retry unmatched later." }
-                if tmdbUnavailable { status += " TMDb fallback unavailable; check token." }
+                if appleUnavailable { matchingStatus += " Apple service unavailable; retry unmatched later." }
+                if tmdbUnavailable { matchingStatus += " TMDb fallback unavailable; check token." }
             }
-            busy = false; linking = false; stopLinks = false
+            if failure { matchingStatus = "Matching paused. " + (status.isEmpty ? matchingStatus : status) }
+            if failure || stopLinks { matchingPaused = true }
+            linking = false; stopLinks = false
+        }
+    }
+
+    private func loadIMDbRatings(force: Bool = false) {
+        guard loaded, !loadFailed, !exclusiveBusy, !ratingsLoading else { return }
+        if !autoIMDbRatings {
+            let alert = NSAlert()
+            alert.messageText = "Enable automatic IMDb ratings?"
+            alert.informativeText = "Download the official IMDb non-commercial ratings dataset for your own personal, non-commercial use. It stays on this Mac, is not distributed with MIND, and matches ratings by IMDb ID only. Review IMDb’s dataset terms before continuing. No movie titles, paths or media are uploaded."
+            alert.addButton(withTitle: "Agree and download")
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Read dataset terms")
+            let response = alert.runModal()
+            if response == .alertThirdButtonReturn {
+                NSWorkspace.shared.open(URL(string: "https://developer.imdb.com/non-commercial-datasets/")!)
+                return
+            }
+            guard response == .alertFirstButtonReturn else { return }
+            autoIMDbRatings = true
+        }
+        ratingsLoading = true
+        ratingsStatus = "Loading IMDb ratings dataset…"
+        Task { @MainActor in
+            defer { ratingsLoading = false }
+            do {
+                let cache = try await IMDbRatingCache.loadOrRefresh(force: force)
+                imdbRatingsIndex = cache
+                var next = library
+                var updated = 0
+                for index in next.films.indices {
+                    if cache.apply(to: &next.films[index]) { updated += 1 }
+                }
+                if updated > 0 && !persist(next) {
+                    ratingsStatus = "IMDb ratings loaded, but catalog save failed. Refresh to retry."
+                    return
+                }
+                ratingsStatus = "IMDb ratings: \(updated.formatted()) updated · dataset \(cache.recorded.formatted(date: .abbreviated, time: .omitted))"
+            } catch {
+                ratingsStatus = "IMDb ratings unavailable: " + error.localizedDescription
+            }
         }
     }
 
@@ -388,28 +458,43 @@ struct MoviesView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Button { startLinkLookup() } label: { Label("Match metadata", systemImage: "sparkles") }
-                    .disabled(busy || loadFailed || !loaded || library.films.isEmpty)
+                    .disabled(matchingLocked || loadFailed || !loaded || (library.films.isEmpty && scanControl == nil))
                 Button("Retry unmatched") { startLinkLookup(retryUnmatched: true) }
-                    .disabled(busy || loadFailed || !loaded || library.films.isEmpty)
+                    .disabled(matchingLocked || loadFailed || !loaded || (library.films.isEmpty && scanControl == nil))
                 Toggle("Automatic matching", isOn: Binding(
                     get: { autoMediaLinks },
                     set: { value in
-                        if !value { autoMediaLinks = false }
-                        else if allowLinkLookup() { autoMediaLinks = true; metadataPrompted = true; startLinkLookup() }
+                        if !value { autoMediaLinks = false; matchingPaused = true; if linking { stopLinks = true } }
+                        else if allowLinkLookup() { autoMediaLinks = true; metadataPrompted = true; matchingPaused = false; startLinkLookup() }
                     }
-                )).toggleStyle(.checkbox).disabled(busy)
+                )).toggleStyle(.checkbox).disabled(exclusiveBusy)
                 Button("TMDb token…") {
                     if let message = MetadataCredentials.configure() { status = message }
-                }.disabled(busy)
+                }.disabled(matchingLocked)
                 Spacer()
             }
             if linking {
                 HStack {
                     ProgressView(value: Double(linksDone), total: Double(max(1, linksTotal)))
                     Text("\(linksDone)/\(linksTotal)").font(.caption.monospacedDigit())
-                    Button(stopLinks ? "Pausing…" : "Pause matching") { stopLinks = true }.disabled(stopLinks)
+                    Button(stopLinks ? "Pausing…" : "Pause matching") { matchingPaused = true; stopLinks = true }.disabled(stopLinks)
                 }
             }
+            if !matchingStatus.isEmpty {
+                Text(matchingStatus).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+    private var ratingsControls: some View {
+        HStack {
+            Button(autoIMDbRatings ? "Refresh IMDb ratings" : "Enable IMDb ratings") {
+                loadIMDbRatings(force: autoIMDbRatings)
+            }.disabled(exclusiveBusy || ratingsLoading || loadFailed || !loaded)
+            if ratingsLoading { ProgressView().controlSize(.small) }
+            if !ratingsStatus.isEmpty {
+                Text(ratingsStatus).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
         }
     }
     private func importIMDb() {
@@ -423,11 +508,11 @@ struct MoviesView: View {
               let basics = selectFile("Choose title.basics.tsv"),
               let ratings = selectFile("Choose title.ratings.tsv") else { return }
         let current = library.films
-        busy = true; status = "Reading local IMDb datasets. Large files can take a few minutes…"
+        exclusiveBusy = true; status = "Reading local IMDb datasets. Large files can take a few minutes…"
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try IMDbImport.enrich(current, basics: basics, ratings: ratings) }
             DispatchQueue.main.async {
-                busy = false
+                exclusiveBusy = false
                 switch result {
                 case .success(let films):
                     var next = library; next.films = films
@@ -447,11 +532,11 @@ struct MoviesView: View {
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn, let url = selectFile("Choose curation evidence TSV") else { return }
         let current = library.films
-        busy = true; status = "Reading local evidence…"
+        exclusiveBusy = true; status = "Reading local evidence…"
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try CurationImport.enrich(current, from: url) }
             DispatchQueue.main.async {
-                busy = false
+                exclusiveBusy = false
                 switch result {
                 case .success(let imported):
                     var next = library; next.films = imported.films
@@ -477,7 +562,7 @@ struct MoviesView: View {
                 Picker("Kind", selection: $kindFilter) {
                     Text("All media").tag(nil as MediaKind?)
                     ForEach(MediaKind.allCases) { Text($0.rawValue).tag(Optional($0)) }
-                }
+                }.disabled(editingLocked)
                 Picker("File type", selection: $formatFilter) {
                     Text("All file types").tag(nil as String?)
                     ForEach(formats, id: \.self) { Text($0).tag(Optional($0)) }
@@ -501,21 +586,21 @@ struct MoviesView: View {
         } detail: {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Button(action: selectDrives) { Label("Index drives", systemImage: "externaldrive.badge.plus") }.disabled(busy || loadFailed || !loaded || library.indexJob != nil)
-                    Button(action: selectFolders) { Label("Index folders", systemImage: "folder.badge.plus") }.disabled(busy || loadFailed || !loaded || library.indexJob != nil)
+                    Button(action: selectDrives) { Label("Index drives", systemImage: "externaldrive.badge.plus") }.disabled(indexLocked || loadFailed || !loaded || library.indexJob != nil)
+                    Button(action: selectFolders) { Label("Index folders", systemImage: "folder.badge.plus") }.disabled(indexLocked || loadFailed || !loaded || library.indexJob != nil)
                     Button(action: importIMDb) { Label("Import IMDb", systemImage: "tray.and.arrow.down") }.disabled(busy || loadFailed || library.films.isEmpty)
                     Button(action: importCuration) { Label("Import curation", systemImage: "list.bullet.rectangle") }.disabled(busy || loadFailed || library.films.isEmpty)
                     Link("IMDb datasets", destination: URL(string: "https://developer.imdb.com/non-commercial-datasets/")!)
                     Spacer()
                     if busy { ProgressView().controlSize(.small) }
                 }
-                metadataControls
-                Text(status).font(.caption).foregroundStyle(.secondary)
+                if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
+                if !indexStatus.isEmpty { Text(indexStatus).font(.caption).foregroundStyle(.secondary) }
                 if let control = scanControl {
                     HStack {
                         ProgressView(value: Double(scanFinished), total: Double(max(1, scanTotal)))
                         Text("\(scanFinished)/\(scanTotal) sources").font(.caption.monospacedDigit())
-                        Button(stopping ? "Pausing…" : "Pause") { stopping = true; control.cancel() }.disabled(stopping)
+                        Button(stopping ? "Pausing…" : "Pause indexing") { stopping = true; control.cancel() }.disabled(stopping)
                     }
                     Text("\(scanCurrent.visited.formatted()) entries checked · \(scanCurrent.videos.formatted()) videos · \(scanCurrent.unreadable.formatted()) unreadable (current source)")
                         .font(.caption).foregroundStyle(.secondary)
@@ -523,8 +608,8 @@ struct MoviesView: View {
                 if library.indexJob != nil && scanControl == nil {
                     HStack {
                         Button(action: resumeScan) { Label("Resume indexing", systemImage: "play.fill") }
-                            .disabled(busy || loadFailed)
-                        Button("Discard resume position…", action: discardScan).disabled(busy || loadFailed)
+                            .disabled(indexLocked || loadFailed)
+                        Button("Discard resume position…", action: discardScan).disabled(indexLocked || loadFailed)
                         Text("\(scanFinished) of \(scanTotal) sources complete").font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -540,12 +625,18 @@ struct MoviesView: View {
                     }
                 }
                 Divider()
+                metadataControls
+                ratingsControls
+                Divider()
                 if let selected, let film = library.films.first(where: { $0.id == selected }) {
-                    FilmEditor(film: film) { edited in
+                    FilmEditor(film: film, editingLocked: busy || loadFailed, imdbCacheLoaded: imdbRatingsIndex != nil) { edited in
+                        guard !busy, !loadFailed else { return }
                         if let index = library.films.firstIndex(where: { $0.id == edited.id }) {
-                            var next = library; next.films[index] = edited; persist(next)
+                            var next = library; next.films[index] = edited
+                            imdbRatingsIndex?.apply(to: &next.films[index])
+                            persist(next)
                         }
-                    }.id(film.id.uuidString + "|" + (film.year.map(String.init) ?? "")).disabled(busy || loadFailed)
+                    }.id(film.id.uuidString + "|" + (film.year.map(String.init) ?? ""))
                 } else {
                     Spacer()
                     Text("No film selected").font(.title2).foregroundStyle(.secondary).frame(maxWidth: .infinity)
@@ -567,10 +658,13 @@ struct MoviesView: View {
             loaded = true
             do {
                 library = try MovieLibrary.load(); selected = library.films.first?.id
+                if !library.films.isEmpty { status = "" }
+                if autoIMDbRatings { loadIMDbRatings() }
                 if let job = library.indexJob {
                     updateScanDisplay(job)
-                    status = "An unfinished indexing job was saved. Resume indexing to continue."
-                } else { offerAutomaticMetadata() }
+                    indexStatus = "An unfinished indexing job was saved. Resume indexing to continue."
+                }
+                offerAutomaticMetadata()
             }
             catch { loadFailed = true; status = "Library could not be read; editing disabled to protect the existing file. \(error.localizedDescription)" }
         }
@@ -579,6 +673,8 @@ struct MoviesView: View {
 
 struct FilmEditor: View {
     let film: Film
+    let editingLocked: Bool
+    let imdbCacheLoaded: Bool
     let save: (Film) -> Void
     @State private var title: String
     @State private var year: String
@@ -595,8 +691,9 @@ struct FilmEditor: View {
     @State private var lookingUp = false
     @State private var lookupNotice = ""
 
-    init(film: Film, save: @escaping (Film) -> Void) {
+    init(film: Film, editingLocked: Bool = false, imdbCacheLoaded: Bool = false, save: @escaping (Film) -> Void) {
         self.film = film; self.save = save
+        self.editingLocked = editingLocked; self.imdbCacheLoaded = imdbCacheLoaded
         _title = State(initialValue: film.title)
         _year = State(initialValue: film.year.map(String.init) ?? "")
     }
@@ -641,6 +738,66 @@ struct FilmEditor: View {
         next.title = clean; next.year = parsed
         save(next)
     }
+    private func providerLink(_ kind: RatingSource) -> URL? {
+        guard let id = film.imdbID else { return nil }
+        if kind == .imdb { return URL(string: "https://www.imdb.com/title/\(id)/") }
+        let name = kind == .letterboxd ? "Letterboxd" : "Rotten Tomatoes"
+        return film.externalMatches?.first(where: { $0.imdbID == id })?.links.first(where: { $0.id == name })?.url
+    }
+
+    private func absentRatingLabel(_ kind: RatingSource) -> String {
+        guard film.imdbID != nil else { return "Identify movie first" }
+        switch kind {
+        case .imdb: return imdbCacheLoaded ? "No score in dataset" : "IMDb cache not loaded"
+        case .letterboxd: return "Live widget below"
+        case .rtCritics, .rtAudience: return "Score not imported"
+        }
+    }
+
+    private var reception: some View {
+        GroupBox("Public reception") {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(RatingSource.allCases) { kind in
+                    HStack {
+                        Text(kind.rawValue)
+                        Spacer()
+                        if let value = film.ratings.first(where: { $0.source == kind }) {
+                            VStack(alignment: .trailing) {
+                                if let url = URL(string: value.url) {
+                                    Link(String(format: "%.1f / %.0f", value.value, kind.maximum), destination: url)
+                                }
+                                Text("\(value.provenance) · \(value.recorded.formatted(date: .abbreviated, time: .omitted))" + (value.votes.map { " · \($0.formatted()) votes" } ?? ""))
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Button(role: .destructive) {
+                                var next = film; next.ratings.removeAll { $0.source == kind }; save(next)
+                            } label: { Image(systemName: "xmark.circle") }
+                                .buttonStyle(.borderless).disabled(editingLocked || (kind == .imdb && imdbCacheLoaded))
+                        } else {
+                            Text(absentRatingLabel(kind)).foregroundStyle(.secondary)
+                            if let url = providerLink(kind) { Link("Open", destination: url) }
+                        }
+                    }
+                }
+                Divider()
+                Picker("Source", selection: $source) {
+                    ForEach(RatingSource.allCases.filter { $0 != .imdb }) { Text($0.rawValue).tag($0) }
+                }.disabled(editingLocked)
+                HStack {
+                    TextField("Score / \(Int(source.maximum))", text: $score).frame(width: 130)
+                    TextField("Direct HTTPS movie page", text: $ratingURL)
+                    Button("Add score") {
+                        guard let value = Double(score.replacingOccurrences(of: ",", with: ".")),
+                              let rating = FilmRating(source: source, value: value, url: ratingURL) else { notice = "Enter a score within the source's range and a link on its official domain."; return }
+                        var next = film; next.setRating(rating); save(next); score = ""; ratingURL = ""; notice = ""
+                    }.disabled(source == .imdb)
+                }.disabled(editingLocked)
+                Text("IMDb uses its official local ratings dataset. Rotten Tomatoes scores require an authorized data source; Letterboxd’s live widget is separate from locally stored scores.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.padding(5)
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -652,7 +809,7 @@ struct FilmEditor: View {
                 )) {
                     Text("Automatic · " + film.inferredKind.rawValue).tag(nil as MediaKind?)
                     ForEach(MediaKind.allCases) { Text($0.rawValue).tag(Optional($0)) }
-                }
+                }.disabled(editingLocked)
                 Text("Automatic classification uses filename, folder and confirmed movie identity hints.").font(.caption).foregroundStyle(.secondary)
                 HStack {
                     TextField("Title", text: $title)
@@ -668,6 +825,7 @@ struct FilmEditor: View {
                         }
                     }
                 }
+                .disabled(editingLocked)
                 .alert("Change film identity?", isPresented: $pendingIdentityReset) {
                     Button("Change and clear attached metadata", role: .destructive) {
                         applyIdentity(title.trimmingCharacters(in: .whitespacesAndNewlines), Int(year))
@@ -684,41 +842,15 @@ struct FilmEditor: View {
                                     Text(match.imdbID + (match.rating.map { String(format: " · %.1f/10", $0.value) } ?? "")).font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Button("Confirm") { var next = film; next.accept(match); save(next) }
+                                Button("Confirm") { var next = film; next.accept(match); save(next) }.disabled(editingLocked)
                             }
                         }
                     }
                 }
-                MediaLinkSuggestions(film: film, save: save)
-                GroupBox("Public reception") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(RatingSource.allCases) { kind in
-                            HStack {
-                                Text(kind.rawValue)
-                                Spacer()
-                                if let value = film.ratings.first(where: { $0.source == kind }) {
-                                    VStack(alignment: .trailing) {
-                                        if let url = URL(string: value.url) { Link(String(format: "%.1f / %.0f", value.value, kind.maximum), destination: url) }
-                                        Text("\(value.provenance) · \(value.recorded.formatted(date: .abbreviated, time: .omitted))" + (value.votes.map { " · \($0) votes" } ?? "")).font(.caption2).foregroundStyle(.secondary)
-                                    }
-                                    Button(role: .destructive) { var next = film; next.ratings.removeAll { $0.source == kind }; save(next) } label: { Image(systemName: "xmark.circle") }.buttonStyle(.borderless)
-                                } else { Text("Not rated").foregroundStyle(.secondary) }
-                            }
-                        }
-                        Divider()
-                        Picker("Source", selection: $source) { ForEach(RatingSource.allCases.filter { $0 != .imdb }) { Text($0.rawValue).tag($0) } }
-                        HStack {
-                            TextField("Score / \(Int(source.maximum))", text: $score).frame(width: 130)
-                            TextField("Direct HTTPS movie page", text: $ratingURL)
-                            Button("Add score") {
-                                guard let value = Double(score.replacingOccurrences(of: ",", with: ".")),
-                                      let rating = FilmRating(source: source, value: value, url: ratingURL) else { notice = "Enter a score within the source's range and a link on its official domain."; return }
-                                var next = film; next.setRating(rating); save(next); score = ""; ratingURL = ""; notice = ""
-                            }.disabled(source == .imdb)
-                        }
-                        Text("IMDb scores use official local dataset import; Rotten Tomatoes and Letterboxd entries are manually supplied pending authorized provider access.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }.padding(5)
+                MediaLinkSuggestions(film: film, editingLocked: editingLocked, save: save)
+                reception
+                if let id = film.imdbID, MovieIdentity.validIMDbID(id) {
+                    LiveLetterboxdRating(imdbID: id)
                 }
                 GroupBox("Cultural & archival value") {
                     VStack(alignment: .leading, spacing: 8) {
@@ -730,7 +862,7 @@ struct FilmEditor: View {
                                     if let text = existing.url, let url = URL(string: text) { Link("User-supplied evidence", destination: url).font(.caption) }
                                 }
                                 Spacer()
-                                Button(role: .destructive) { var next = film; next.tags.removeAll { $0.kind == existing.kind }; save(next) } label: { Image(systemName: "xmark.circle") }.buttonStyle(.borderless)
+                                Button(role: .destructive) { var next = film; next.tags.removeAll { $0.kind == existing.kind }; save(next) } label: { Image(systemName: "xmark.circle") }.buttonStyle(.borderless).disabled(editingLocked)
                             }
                         }
                         Divider()
@@ -762,18 +894,18 @@ struct FilmEditor: View {
                             Label("Archive priority: preserve the best available version; review before cleanup.", systemImage: "archivebox")
                                 .font(.callout).foregroundStyle(.secondary)
                         }
-                        Picker("Tag", selection: $tag) { ForEach(CurationKind.allCases) { Text($0.rawValue).tag($0) } }
+                        Picker("Tag", selection: $tag) { ForEach(CurationKind.allCases) { Text($0.rawValue).tag($0) } }.disabled(editingLocked)
                         if let official = tag.officialSource {
                             Link("Open official source", destination: official)
                             Text(tag.evidenceGuidance).font(.caption).foregroundStyle(.secondary)
                         }
-                        TextField("Reason / source confirmation", text: $reason)
-                        TextField("Evidence URL (required for official distinctions)", text: $evidenceURL)
+                        TextField("Reason / source confirmation", text: $reason).disabled(editingLocked)
+                        TextField("Evidence URL (required for official distinctions)", text: $evidenceURL).disabled(editingLocked)
                         Button("Add curation tag") {
                             guard let value = CurationTag(kind: tag, reason: reason, url: evidenceURL.isEmpty ? nil : evidenceURL) else { notice = "A reason is required; official distinctions also need an appropriate source page."; return }
                             var next = film; next.tags.removeAll { $0.kind == tag }; next.tags.append(value); save(next)
                             reason = ""; evidenceURL = ""; notice = ""
-                        }
+                        }.disabled(editingLocked)
                         Text("Official selections, awards and preservation distinctions are user-confirmed and source-linked. Wikidata leads are not verified tags. Other tags are personal curation, not awards.").font(.caption).foregroundStyle(.secondary)
                     }.padding(5)
                 }

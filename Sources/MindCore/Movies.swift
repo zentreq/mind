@@ -26,10 +26,10 @@ public struct FilmRating: Codable, Equatable, Identifiable {
     public let url: String
     public let recorded: Date
     public let provenance: String
-    public init?(source: RatingSource, value: Double, votes: Int? = nil, url: String, provenance: String = "User-entered") {
+    public init?(source: RatingSource, value: Double, votes: Int? = nil, url: String, provenance: String = "User-entered", recorded: Date = Date()) {
         guard source.accepts(value), source.acceptsURL(url), votes.map({ $0 >= 0 }) ?? true else { return nil }
         self.source = source; self.value = value; self.votes = votes
-        self.url = url; self.provenance = provenance; self.recorded = Date()
+        self.url = url; self.provenance = provenance; self.recorded = recorded
     }
 }
 
@@ -294,7 +294,11 @@ public struct MovieLibrary: Codable, Equatable {
         }
         for file in files {
             if let (i, j) = pathIndex[file.path] {
-                films[i].versions[j] = file
+                if films[i].versions[j] != file {
+                    films[i].versions[j] = file
+                    // A changed file may contain new identity evidence.
+                    films[i].metadataRevision = nil
+                }
                 continue
             }
             let parsed = MovieIdentity.parse(file.path)
@@ -304,6 +308,7 @@ public struct MovieLibrary: Codable, Equatable {
             if matches.count == 1, let i = matches.first {
                 pathIndex[file.path] = (i, films[i].versions.count)
                 films[i].versions.append(file)
+                films[i].metadataRevision = nil
             } else {
                 let i = films.count
                 films.append(Film(title: parsed.title, year: parsed.year, versions: [file]))
@@ -469,7 +474,7 @@ public enum MovieError: LocalizedError {
 // Read only local, user-supplied IMDb non-commercial TSVs. No web scraping,
 // network calls, database redistribution or automatic identity confirmation.
 public enum IMDbImport {
-    private static func lines(at url: URL, body: (String) throws -> Void) throws {
+    static func lines(at url: URL, body: (String) throws -> Void) throws {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var tail = Data()

@@ -2,6 +2,13 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.8.1 — Concurrent indexing, matching and ratings
+
+- Index drives/folders and identify movies at the same time. Each job has its own progress and pause control. Matching picks up newly indexed movies and rechecks groups whose file versions changed. Checkpoints, identities and existing ratings survive updates.
+- **Enable IMDb ratings** once to review the personal-use terms and automatically download/cache just the official IMDb ratings dataset. Confirmed IMDb IDs (including previously matched movies) receive scores and vote counts; future matches use the same local cache. Refresh on app launch if older than 24 hours, or manually. No movie filenames or titles are sent to IMDb; the dataset is not bundled or distributed.
+- **Show live Letterboxd rating** enables the official [Letterboxd ratings widget](https://letterboxd.com/about/embed-our-ratings/) for the selected confirmed movie. The IMDb ID is sent to Letterboxd; scores are not scraped or cached by MIND. Rotten Tomatoes links remain available but numerical scores require authorized data or manual entry.
+- Database links and Finder reveal remain usable while jobs are running; catalog edits/import/reset wait until they are paused.
+
 ## v0.8.0 — Apple-first automatic movie metadata
 
 - **Automatic matching** runs on opening an existing catalog or completing an index, after one explicit opt-in. Match metadata starts/resumes immediately; the selected film is checked first. Results are saved in the movie index; prior v0.7 lookup results are revisited once with the new matcher. Pause and Retry unmatched remain available.
@@ -82,7 +89,7 @@ The Movies tab adds user-selected read-only folder indexing, provisional movie g
 
 - Choose **Index folder** to record video file paths and sizes without reading movie content.
 - Choose **Import IMDb** and select decompressed `title.basics.tsv` and `title.ratings.tsv` downloaded from [IMDb's official non-commercial datasets](https://developer.imdb.com/non-commercial-datasets/). Review candidate identities before accepting scores. Existing confirmed IMDb IDs refresh on subsequent imports. Initial matching uses primary/original title and year; localized AKA matching is not yet implemented.
-- Rotten Tomatoes critics' and audience scores and Letterboxd ratings are user-entered, source-linked and dated until authorized provider access is available. Do not scrape sources or share imported IMDb data.
+- Rotten Tomatoes critics' and audience scores and locally stored Letterboxd ratings are user-entered, source-linked and dated; the optional official Letterboxd embed provides live ratings for the selected movie. Do not scrape sources or share imported IMDb data.
 - Add source-backed FBW or National Film Registry distinctions, or your own cultural/historical/artistic tags. Official distinctions are user-confirmed, not independently verified. Tags add preservation priority, never deletion approval.
 - Local index: `~/Library/Application Support/MIND/movies.json`. Catalog updates are atomic; disconnected paths are retained. The local index is not uploaded; optional curation discovery sends the confirmed IMDb ID as described above. This first file index is JSON, not SQLite, and is not a content hash database.
 
