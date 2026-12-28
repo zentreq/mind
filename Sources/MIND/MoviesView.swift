@@ -12,6 +12,17 @@ struct MoviesView: View {
     @State private var loaded = false
     @State private var culturalOnly = false
     @State private var sourceFilter: CurationKind?
+    @State private var showDrivePicker = false
+    @State private var driveSources: [MovieScanSource] = []
+    @State private var driveNotices: [String] = []
+    @State private var scanControl: MovieScanControl?
+    @State private var stopping = false
+    @State private var scanGeneration = UUID()
+    @State private var activeSource: String?
+    @State private var scanTotal = 0
+    @State private var scanFinished = 0
+    @State private var scanCurrent = MovieScanProgressDisplay()
+    @State private var scanSummaries: [ScanSummary] = []
 
     private var filtered: [Film] {
         library.films.filter { film in
@@ -34,22 +45,99 @@ struct MoviesView: View {
         panel.allowsMultipleSelection = false
         return panel.runModal() == .OK ? panel.url : nil
     }
-    private func scan() {
-        guard !busy, !loadFailed, let folder = selectFile("Select a movie folder", directories: true) else { return }
-        busy = true; status = "Indexing filenames in the selected folder…"
+    private struct MovieScanProgressDisplay {
+        var visited = 0
+        var videos = 0
+        var unreadable = 0
+    }
+    private struct ScanSummary: Identifiable {
+        let id: String
+        let text: String
+        let warning: Bool
+    }
+    private func selectFolders() {
+        guard !busy, !loadFailed, loaded else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Select one or more movie folders or drives"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        guard panel.runModal() == .OK else { return }
+        startScan(panel.urls.map { MovieScanSource(folder: $0) })
+    }
+    private func selectDrives() {
+        guard !busy, !loadFailed, loaded else { return }
+        busy = true; status = "Discovering mounted external drives and NAS shares…"
+        let overrides = UserDefaults.standard.dictionary(forKey: "mind.roles") as? [String: String] ?? [:]
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try MovieScanner.scan(folder: folder) }
+            let discovery = Inventory.discover()
+            let sources = MovieScanSource.drives(from: discovery.items, roleOverrides: overrides)
             DispatchQueue.main.async {
-                busy = false
+                driveSources = sources; driveNotices = discovery.notices
+                busy = false; status = "Choose drives to index."
+                showDrivePicker = true
+            }
+        }
+    }
+    private func startScan(_ selectedSources: [MovieScanSource]) {
+        guard !busy, !loadFailed, loaded else { return }
+        let sources = MovieScanSource.unique(selectedSources)
+        guard !sources.isEmpty else { return }
+        let control = MovieScanControl()
+        let generation = UUID()
+        scanGeneration = generation
+        scanControl = control; stopping = false
+        scanTotal = sources.count; scanFinished = 0
+        scanSummaries = []; scanCurrent = MovieScanProgressDisplay()
+        busy = true
+        Task { @MainActor in
+            var videos = 0
+            var unreadable = 0
+            var failures = 0
+            var started = 0
+            var saveFailed = false
+            for source in sources {
+                guard !control.isCancelled else { break }
+                started += 1
+                activeSource = source.id
+                scanCurrent = MovieScanProgressDisplay()
+                status = "Indexing \(source.name) (\(started) of \(sources.count))…"
+                let result = await Task.detached(priority: .utility) {
+                    Result {
+                        try source.validateMountedRoot()
+                        return try MovieScanner.scan(folder: source.folder, control: control) { progress in
+                            DispatchQueue.main.async {
+                                guard scanGeneration == generation, activeSource == source.id else { return }
+                                scanCurrent = MovieScanProgressDisplay(visited: progress.visited, videos: progress.videos, unreadable: progress.unreadable)
+                            }
+                        }
+                    }
+                }.value
+                activeSource = nil
                 switch result {
-                case .success(let result):
+                case .success(let found):
                     var next = library
-                    next.merge(result.files)
-                    guard persist(next) else { return }
-                    status = "Found \(result.files.count) video files; \(result.unreadable) unreadable entries. File groups are provisional."
+                    next.merge(found.files)
+                    // Checkpoint every completed or cooperatively cancelled source.
+                    guard persist(next) else { saveFailed = true; break }
+                    videos += found.files.count
+                    unreadable += found.unreadable
+                    scanSummaries.append(ScanSummary(id: source.id,
+                        text: "\(source.name): \(found.files.count.formatted()) videos · \(found.unreadable.formatted()) unreadable" + (found.cancelled ? " · partial, saved" : " · saved"),
+                        warning: found.unreadable > 0 || found.cancelled))
+                    if !found.cancelled { scanFinished += 1 }
                     if selected == nil { selected = library.films.first?.id }
-                case .failure(let error): status = error.localizedDescription
+                case .failure(let error):
+                    failures += 1
+                    scanFinished += 1
+                    scanSummaries.append(ScanSummary(id: source.id, text: "\(source.name): \(error.localizedDescription)", warning: true))
                 }
+                if saveFailed || control.isCancelled { break }
+            }
+            scanControl = nil; activeSource = nil; busy = false; stopping = false
+            if !saveFailed {
+                let prefix = control.isCancelled ? "Stopped; saved results retained." : "Indexing finished."
+                status = "\(prefix) \(videos.formatted()) videos encountered · \(unreadable.formatted()) unreadable entries · \(failures) failed sources. Groups are provisional."
             }
         }
     }
@@ -127,7 +215,8 @@ struct MoviesView: View {
         } detail: {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Button(action: scan) { Label("Index folder", systemImage: "folder.badge.plus") }.disabled(busy || loadFailed)
+                    Button(action: selectDrives) { Label("Index drives", systemImage: "externaldrive.badge.plus") }.disabled(busy || loadFailed || !loaded)
+                    Button(action: selectFolders) { Label("Index folders", systemImage: "folder.badge.plus") }.disabled(busy || loadFailed || !loaded)
                     Button(action: importIMDb) { Label("Import IMDb", systemImage: "tray.and.arrow.down") }.disabled(busy || loadFailed || library.films.isEmpty)
                     Button(action: importCuration) { Label("Import curation", systemImage: "list.bullet.rectangle") }.disabled(busy || loadFailed || library.films.isEmpty)
                     Link("IMDb datasets", destination: URL(string: "https://developer.imdb.com/non-commercial-datasets/")!)
@@ -135,6 +224,26 @@ struct MoviesView: View {
                     if busy { ProgressView().controlSize(.small) }
                 }
                 Text(status).font(.caption).foregroundStyle(.secondary)
+                if let control = scanControl {
+                    HStack {
+                        ProgressView(value: Double(scanFinished), total: Double(max(1, scanTotal)))
+                        Text("\(scanFinished)/\(scanTotal) sources").font(.caption.monospacedDigit())
+                        Button(stopping ? "Stopping…" : "Stop") { stopping = true; control.cancel() }.disabled(stopping)
+                    }
+                    Text("\(scanCurrent.visited.formatted()) entries checked · \(scanCurrent.videos.formatted()) videos · \(scanCurrent.unreadable.formatted()) unreadable (current source)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !scanSummaries.isEmpty {
+                    DisclosureGroup("Source results (\(scanSummaries.count))") {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(scanSummaries) { summary in
+                                    Text(summary.text).font(.caption).foregroundStyle(summary.warning ? Color.orange : Color.secondary)
+                                }
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxHeight: 140)
+                    }
+                }
                 Divider()
                 if let selected, let film = library.films.first(where: { $0.id == selected }) {
                     FilmEditor(film: film) { edited in
@@ -145,13 +254,20 @@ struct MoviesView: View {
                 } else {
                     Spacer()
                     Text("No film selected").font(.title2).foregroundStyle(.secondary).frame(maxWidth: .infinity)
-                    Text("Index a selected folder. MIND reads filenames and file sizes only.").foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                    Text("Index connected drives or selected folders. MIND reads video filenames and file sizes only.").foregroundStyle(.secondary).frame(maxWidth: .infinity)
                     Spacer()
                 }
                 Text("Information courtesy of IMDb (https://www.imdb.com). Used with permission. Local personal-use imports only.")
                     .font(.caption2).foregroundStyle(.secondary)
             }.padding(16)
-        }.task {
+        }
+        .sheet(isPresented: $showDrivePicker) {
+            DriveScanPicker(sources: driveSources, notices: driveNotices) { chosen in
+                showDrivePicker = false
+                startScan(chosen)
+            }
+        }
+        .task {
             guard !loaded else { return }
             loaded = true
             do { library = try MovieLibrary.load(); selected = library.films.first?.id }

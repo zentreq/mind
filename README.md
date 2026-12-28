@@ -2,6 +2,13 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.5.0 — Multi-drive indexing
+
+- **Index drives** discovers the currently mounted external drives and NAS shares, then presents a checklist of sources. Backup-named drives and sources assigned the Protected backup role are excluded by default; they can be explicitly opted in for read-only indexing.
+- **Index folders** supports selecting multiple individual folders. The system root and /Volumes parent are refused; symlinks, hidden paths, package descendants and separately mounted filesystems beneath a root are skipped when identified.
+- Sources are indexed sequentially, with per-source live entry/video/error counts, completed-source progress, cooperative Stop and a source-results summary. Each source's results are checkpointed in the local catalog, including partial results when stopped. A disconnected/unavailable source is reported; saved catalog entries are not removed. Re-indexing merges by file path instead of adding duplicate path entries; it still enumerates the selected folders and is not a content-diff scan or automatic resume.
+- The index records filenames, file sizes and modification dates; it does not decode video, identify actual movie titles with certainty, verify content duplicates or move/delete media.
+
 ## v0.4.1 — App icon
 
 MIND's simplified circular mark (four accent colors plus white) is included in the repository as `assets/MIND.png`. The macOS packaging script generates a native multi-resolution ICNS with `sips` and `iconutil`, and includes it in the signed app bundle.

@@ -230,30 +230,126 @@ public struct MovieLibrary: Codable, Equatable {
     }
 }
 
+public struct MovieScanProgress: Equatable {
+    public let visited: Int
+    public let videos: Int
+    public let unreadable: Int
+}
+
 public struct MovieScanResult {
     public let files: [MediaVersion]
     public let unreadable: Int
+    public let visited: Int
+    public let cancelled: Bool
 }
-public enum MovieScanner {
-    public static func scan(folder: URL) throws -> MovieScanResult {
-        let extensions = Set(["mkv", "mp4", "m4v", "mov", "avi", "m2ts", "ts", "webm", "mpg", "mpeg", "wmv"])
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
-        let folder = folder.standardizedFileURL
-        guard folder.path != "/", !folder.path.hasPrefix("/System/"), folder.path != "/System" else {
-            throw MovieError.invalid("Select a media folder, not the system root.")
+
+/// A cooperative, thread-safe stop request. An in-flight filesystem call
+/// cannot be interrupted, but the next directory entry honors the request.
+public final class MovieScanControl: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    public init() {}
+    public func cancel() { lock.lock(); stopped = true; lock.unlock() }
+    public var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+}
+
+public struct MovieScanSource: Identifiable, Equatable {
+    public let id: String
+    public let name: String
+    public let folder: URL
+    public let mountedStorageID: String?
+    public let protectedBackup: Bool
+
+    public init(folder: URL) {
+        self.folder = folder.standardizedFileURL
+        self.id = self.folder.path
+        self.name = self.folder.lastPathComponent
+        self.mountedStorageID = nil
+        self.protectedBackup = false
+    }
+
+    private init(item: StorageItem, mount: String, role: StorageRole) {
+        let folder = URL(fileURLWithPath: mount, isDirectory: true).standardizedFileURL
+        self.folder = folder
+        self.id = folder.path
+        self.name = item.name
+        self.mountedStorageID = item.id
+        let lower = item.name.lowercased()
+        self.protectedBackup = role == .backup || lower.contains("backup") || lower.contains("time machine") || lower.contains("timemachine")
+    }
+    public static func drives(from items: [StorageItem], roleOverrides: [String: String] = [:]) -> [MovieScanSource] {
+        var seen = Set<String>()
+        return items.compactMap { item in
+            guard let mount = item.mount, mount.hasPrefix("/"), mount != "/", mount != "/Volumes" else { return nil }
+            let role = roleOverrides[item.id].flatMap(StorageRole.init(rawValue:)) ?? item.recommended
+            let source = MovieScanSource(item: item, mount: mount, role: role)
+            return seen.insert(source.id).inserted ? source : nil
         }
+    }
+    // Preserve selection order while removing identical normalized paths.
+    // Nested folders remain explicit; the catalog deduplicates by file path.
+    public static func unique(_ sources: [MovieScanSource]) -> [MovieScanSource] {
+        var seen = Set<String>()
+        return sources.filter { source in
+            seen.insert(source.id).inserted
+        }
+    }
+
+    public func validateMountedRoot() throws {
+        guard let storageID = mountedStorageID else { return }
+        let mounts = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeUUIDStringKey], options: []) ?? []
+        guard let live = mounts.first(where: { $0.standardizedFileURL.path == folder.path }) else {
+            throw MovieError.invalid("Drive or share is no longer mounted. Reconnect and retry.")
+        }
+        if storageID.hasPrefix("volume:"), let uuid = try? live.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString,
+           storageID.caseInsensitiveCompare("volume:" + uuid) != .orderedSame {
+            throw MovieError.invalid("The mounted volume's identity changed. Refresh the drive list.")
+        }
+    }
+}
+
+public enum MovieScanner {
+    public static func scan(folder: URL, control: MovieScanControl = MovieScanControl(),
+                            progress: ((MovieScanProgress) -> Void)? = nil) throws -> MovieScanResult {
+        let extensions = Set(["mkv", "mp4", "m4v", "mov", "avi", "m2ts", "ts", "webm", "mpg", "mpeg", "wmv", "mts", "vob", "mxf", "flv", "asf", "divx", "ogv"])
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .volumeURLKey]
+        let folder = folder.standardizedFileURL
+        guard folder.path != "/", folder.path != "/Volumes", !folder.path.hasPrefix("/System/"), folder.path != "/System" else {
+            throw MovieError.invalid("Select specific drives or media folders, not the system root or the /Volumes parent.")
+        }
+        let folderValues = try folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .volumeURLKey])
+        guard folderValues.isDirectory == true, folderValues.isSymbolicLink != true else {
+            throw MovieError.invalid("The scan source is not a real directory.")
+        }
+        let volumePath = folderValues.volume?.standardizedFileURL.path
         var unreadable = 0
-        guard let iterator = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in unreadable += 1; return true }) else {
+        var visited = 0
+        var results: [MediaVersion] = []
+        var lastUpdate = Date.distantPast
+        func publish(force: Bool = false) {
+            let now = Date()
+            guard force || now.timeIntervalSince(lastUpdate) >= 0.4 else { return }
+            lastUpdate = now
+            progress?(MovieScanProgress(visited: visited, videos: results.count, unreadable: unreadable))
+        }
+        guard let iterator = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in unreadable += 1; return !control.isCancelled }) else {
             throw MovieError.invalid("Unable to open the selected media folder.")
         }
-        var results: [MediaVersion] = []
-        for case let url as URL in iterator {
+        while !control.isCancelled, let url = iterator.nextObject() as? URL {
+            visited += 1
+            defer { publish() }
             guard let values = try? url.resourceValues(forKeys: Set(keys)) else { unreadable += 1; continue }
             if values.isSymbolicLink == true { iterator.skipDescendants(); continue }
+            // Do not silently enter another filesystem mounted under a selected drive.
+            if let volumePath, let entryPath = values.volume?.standardizedFileURL.path, entryPath != volumePath {
+                if values.isDirectory == true { iterator.skipDescendants() }
+                continue
+            }
             guard values.isRegularFile == true, extensions.contains(url.pathExtension.lowercased()), let size = values.fileSize else { continue }
             results.append(MediaVersion(path: url.standardizedFileURL.path, bytes: Int64(size), modified: values.contentModificationDate))
         }
-        return MovieScanResult(files: results, unreadable: unreadable)
+        publish(force: true)
+        return MovieScanResult(files: results, unreadable: unreadable, visited: visited, cancelled: control.isCancelled)
     }
 }
 public enum MovieError: LocalizedError {
