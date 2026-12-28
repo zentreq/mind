@@ -2,6 +2,10 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.4.1 — App icon
+
+MIND's simplified circular mark (four accent colors plus white) is included in the repository as `assets/MIND.png`. The macOS packaging script generates a native multi-resolution ICNS with `sips` and `iconutil`, and includes it in the signed app bundle.
+
 ## v0.4.0 — Storage inspector (preview)
 
 - Compact two-line storage rows preserve the selected drive's full inspector and fit more sources on screen.
