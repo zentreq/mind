@@ -5,26 +5,21 @@ import MindCore
 
 private struct RankingSettings: Equatable {
     let count: Int
-    let period: Int
+    let years: ClosedRange<Int>
     let minimumVotes: Int
-    let excludeIndia: Bool
+    let excludedCountries: Set<String>
     let includeUnknown: Bool
-    var years: ClosedRange<Int> {
-        let year = Calendar.current.component(.year, from: Date())
-        switch period {
-        case -10, -20, -30: return (year + period + 1)...year
-        case 0: return 1870...year
-        default: return period...max(period, min(period + 9, year))
-        }
-    }
 }
 
 struct TopMoviesView: View {
+    let onReview: (TopMovie) -> Void
     @AppStorage("mind.topMoviesConsent") private var consent = false
     @AppStorage("mind.topMoviesCount") private var limit = 1000
-    @AppStorage("mind.topMoviesPeriod") private var period = 0
+    @AppStorage("mind.topMoviesPeriod") private var legacyPeriod = 0
+    @AppStorage("mind.topMoviesYearRange") private var storedYearRange = ""
     @AppStorage("mind.topMoviesMinVotes") private var minimumVotes = 10000
-    @AppStorage("mind.topMoviesExcludeIndia") private var excludeIndia = true
+    @AppStorage("mind.topMoviesExcludeIndia") private var legacyExcludeIndia = true
+    @AppStorage("mind.topMoviesExcludedCountries") private var storedCountries = "unset"
     @AppStorage("mind.topMoviesIncludeUnknownOrigin") private var includeUnknown = false
     @State private var missingOnly = false
     @State private var snapshot: TopMovieSnapshot?
@@ -42,9 +37,16 @@ struct TopMoviesView: View {
     @State private var ownershipDirty = false
     @State private var generation = UUID()
     @State private var rankingTask: Task<Void, Never>?
+    private var yearRange: MovieYearRange {
+        MovieYearRange(stored: storedYearRange, legacyPeriod: legacyPeriod,
+                       currentYear: Calendar.current.component(.year, from: Date()))
+    }
+    private var excludedCountries: Set<String> {
+        MovieCountryCatalog.selection(stored: storedCountries, legacyExcludeIndia: legacyExcludeIndia)
+    }
     private var settings: RankingSettings {
-        RankingSettings(count: limit, period: period, minimumVotes: minimumVotes,
-                        excludeIndia: excludeIndia, includeUnknown: includeUnknown)
+        RankingSettings(count: limit, years: yearRange.years, minimumVotes: minimumVotes,
+                        excludedCountries: excludedCountries, includeUnknown: includeUnknown)
     }
     private var visibleRows: [RankedMovie] {
         missingOnly ? rows.filter { ownership.status(for: $0.movie) == .missing } : rows
@@ -87,7 +89,7 @@ struct TopMoviesView: View {
                 if !ownershipError.isEmpty { Text(ownershipError).foregroundStyle(.orange).font(.caption) }
                 if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
                 List(visibleRows) { row in
-                    TopMovieRow(row: row, ownership: ownership)
+                    TopMovieRow(row: row, ownership: ownership, onReview: { onReview(row.movie) })
                         .listRowBackground(ownership.status(for: row.movie) == .missing ? Color.red.opacity(0.13) : Color.clear)
                 }
                 .listStyle(.plain)
@@ -118,23 +120,17 @@ struct TopMoviesView: View {
                 Picker("List size", selection: $limit) {
                     ForEach([100, 250, 500, 1000, 2000, 5000, 10000], id: \.self) { Text("Top \($0.formatted())").tag($0) }
                 }.frame(maxWidth: 200)
-                Picker("Period", selection: $period) {
-                    Text("All years").tag(0)
-                    Text("Last 10 years").tag(-10)
-                    Text("Last 20 years").tag(-20)
-                    Text("Last 30 years").tag(-30)
-                    ForEach(Array(stride(from: Calendar.current.component(.year, from: Date()) / 10 * 10, through: 1880, by: -10)), id: \.self) { decade in
-                        Text("\(decade)s").tag(decade)
-                    }
-                }.frame(maxWidth: 230)
                 Picker("Minimum votes", selection: $minimumVotes) {
-                    ForEach([1000, 5000, 10000, 25000, 50000, 100000], id: \.self) { Text($0.formatted()).tag($0) }
+                    ForEach([1000, 5000, 10000, 25000, 50000, 100000, 150000, 200000], id: \.self) { Text($0.formatted()).tag($0) }
                 }.frame(maxWidth: 240)
                 Spacer()
             }
+            YearRangeSlider(range: yearRange) { storedYearRange = $0.stored }
             HStack(spacing: 18) {
-                Toggle("Exclude India (production country)", isOn: $excludeIndia)
-                Toggle("Include unknown origin", isOn: $includeUnknown).disabled(!excludeIndia)
+                MovieCountryPicker(selected: excludedCountries, observed: Set(origins.values.flatMap(\.countries))) { selection in
+                    storedCountries = selection.sorted().joined(separator: ",")
+                }
+                Toggle("Include unknown origin", isOn: $includeUnknown).disabled(excludedCountries.isEmpty)
                 Toggle("Not indexed only", isOn: $missingOnly)
                 Spacer()
             }
@@ -220,11 +216,11 @@ struct TopMoviesView: View {
             defer { if generation == token { checking = false } }
             while generation == token && !Task.isCancelled {
                 let plan = TopMovieRanking.plan(candidates: candidates, limit: current.count, origins: origins,
-                                                excludeIndia: current.excludeIndia, includeUnknown: current.includeUnknown)
+                                                excludedCountries: current.excludedCountries, includeUnknown: current.includeUnknown)
                 rows = plan.rows
-                let counts = "\(plan.excludedIndia.formatted()) India-origin excluded · \(plan.unknown.formatted()) origin unknown"
+                let counts = "\(plan.excludedOrigin.formatted()) excluded by country · \(plan.unknown.formatted()) origin unknown"
                 if plan.pending.isEmpty {
-                    status = current.excludeIndia ? counts : "Production-country filter off."
+                    status = !current.excludedCountries.isEmpty ? counts : "Production-country filter off."
                     if rows.count < current.count { status += " · Only \(rows.count.formatted()) eligible titles." }
                     break
                 }
@@ -250,6 +246,7 @@ struct TopMoviesView: View {
 private struct TopMovieRow: View {
     let row: RankedMovie
     let ownership: MovieOwnership
+    let onReview: () -> Void
     private var movie: TopMovie { row.movie }
     private var status: MovieOwnershipStatus { ownership.status(for: movie) }
     private var statusColor: Color {
@@ -276,7 +273,15 @@ private struct TopMovieRow: View {
                 Text(String(format: "%.1f / 10", movie.rating)).fontWeight(.semibold).monospacedDigit()
                 Text("\(movie.votes.formatted()) votes").font(.caption).foregroundStyle(.secondary)
             }.frame(width: 120, alignment: .trailing)
-            Text(status.rawValue).font(.callout).foregroundStyle(statusColor).frame(width: 115, alignment: .leading)
+            if status == .possible {
+                Button(action: onReview) {
+                    Label("Review match", systemImage: "questionmark.circle").font(.callout)
+                }.buttonStyle(.borderless).foregroundStyle(.orange)
+                    .frame(width: 135, alignment: .leading)
+                    .help("Inspect the matching files and confirm the IMDb identity.")
+            } else {
+                Text(status.rawValue).font(.callout).foregroundStyle(statusColor).frame(width: 135, alignment: .leading)
+            }
             if status == .indexed {
                 Menu {
                     ForEach(ownership.versions(for: movie)) { version in

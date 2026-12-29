@@ -185,32 +185,39 @@ public struct RankedMovie: Identifiable, Sendable {
 public struct TopMoviePlan: Sendable {
     public let rows: [RankedMovie]
     public let pending: [String]
-    public let excludedIndia: Int
+    public let excludedOrigin: Int
+    public var excludedIndia: Int { excludedOrigin } // compatibility with the earlier India-only API
     public let unknown: Int
 }
 
 public enum TopMovieRanking {
     public static func plan(candidates: [TopMovie], limit: Int, origins: [String: MovieOrigin],
                             excludeIndia: Bool, includeUnknown: Bool) -> TopMoviePlan {
+        plan(candidates: candidates, limit: limit, origins: origins,
+             excludedCountries: excludeIndia ? ["Q668"] : [], includeUnknown: includeUnknown)
+    }
+
+    public static func plan(candidates: [TopMovie], limit: Int, origins: [String: MovieOrigin],
+                            excludedCountries: Set<String>, includeUnknown: Bool) -> TopMoviePlan {
         var rows: [RankedMovie] = []
-        var india = 0, unknown = 0
+        var excluded = 0, unknown = 0
         var pending: [String] = []
-        guard limit > 0 else { return TopMoviePlan(rows: [], pending: [], excludedIndia: 0, unknown: 0) }
+        guard limit > 0 else { return TopMoviePlan(rows: [], pending: [], excludedOrigin: 0, unknown: 0) }
         for (index, movie) in candidates.enumerated() {
             if rows.count >= limit { break }
             let origin = origins[movie.id]
-            if excludeIndia {
+            if !excludedCountries.isEmpty {
                 guard let origin else {
                     // Resolve the missing prefix before ranking later films.
                     pending = Array(candidates[index...].lazy.filter { origins[$0.id] == nil }.prefix(MovieOriginLookup.batchSize).map(\.id))
                     break
                 }
-                if origin.includesIndia { india += 1; continue }
+                if !excludedCountries.isDisjoint(with: origin.countries) { excluded += 1; continue }
                 if !origin.isKnown { unknown += 1; if !includeUnknown { continue } }
             }
             rows.append(RankedMovie(rank: rows.count + 1, movie: movie, origin: origin))
         }
-        return TopMoviePlan(rows: rows, pending: pending, excludedIndia: india, unknown: unknown)
+        return TopMoviePlan(rows: rows, pending: pending, excludedOrigin: excluded, unknown: unknown)
     }
 }
 
@@ -218,25 +225,60 @@ public enum MovieOwnershipStatus: String, Sendable {
     case indexed = "Indexed", possible = "Review match", missing = "Not indexed", unavailable = "Index unavailable"
 }
 
+public struct TopMovieReviewCandidate: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let title: String
+    public let year: Int?
+    public let versions: [MediaVersion]
+    public init(_ film: Film) {
+        id = film.id; title = film.title; year = film.year; versions = film.versions
+    }
+}
+
 public struct MovieOwnership: Sendable {
     private var confirmed: [String: [MediaVersion]] = [:]
-    private var possible: Set<String> = []
+    private var possible: [String: [TopMovieReviewCandidate]] = [:]
+    private var suggested: [String: [TopMovieReviewCandidate]] = [:]
     private var available = false
     public init(library: MovieLibrary? = nil) {
         guard let library else { return }
         available = true
         for film in library.films where !film.versions.isEmpty && film.kind != .tvSeries && film.kind != .clip {
             if let id = film.imdbID { confirmed[id, default: []].append(contentsOf: film.versions) }
-            else if let key = MovieIdentity.key(film.title, film.year) { possible.insert(key) }
+            else {
+                let candidate = TopMovieReviewCandidate(film)
+                if let key = MovieIdentity.key(film.title, film.year) { possible[key, default: []].append(candidate) }
+                let ids = Set(film.candidates.map(\.imdbID) + (film.externalMatches ?? []).map(\.imdbID))
+                for id in ids { suggested[id, default: []].append(candidate) }
+            }
         }
     }
     public func versions(for movie: TopMovie) -> [MediaVersion] { confirmed[movie.id] ?? [] }
+    public func reviewCandidates(for movie: TopMovie) -> [TopMovieReviewCandidate] {
+        let keys = [movie.title, movie.originalTitle].compactMap { MovieIdentity.key($0, movie.year) }
+        let matches = keys.flatMap { possible[$0] ?? [] } + (suggested[movie.id] ?? [])
+        var seen = Set<UUID>()
+        return matches.filter { seen.insert($0.id).inserted }
+    }
     public func status(for movie: TopMovie) -> MovieOwnershipStatus {
         guard available else { return .unavailable }
         if confirmed[movie.id] != nil { return .indexed }
-        if [movie.title, movie.originalTitle].contains(where: { title in
-            MovieIdentity.key(title, movie.year).map { possible.contains($0) } ?? false
-        }) { return .possible }
+        if !reviewCandidates(for: movie).isEmpty { return .possible }
         return .missing
+    }
+}
+
+extension MovieLibrary {
+    /// Confirm only a still-unidentified, still-matching catalog group. Never
+    /// overwrite a different IMDb identity or a changed set of file versions.
+    @discardableResult
+    public mutating func confirmTopMovie(_ movie: TopMovie, candidate: TopMovieReviewCandidate) -> Bool {
+        guard MovieIdentity.validIMDbID(movie.id),
+              let index = films.firstIndex(where: { $0.id == candidate.id }),
+              films[index].imdbID == nil,
+              MovieOwnership(library: self).reviewCandidates(for: movie).contains(candidate) else { return false }
+        films[index].accept(FilmMatch(imdbID: movie.id, title: movie.title, year: movie.year))
+        films[index].identitySource = "User confirmed from Top Movies"
+        return true
     }
 }

@@ -2,6 +2,13 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.9.1 — Year range, flexible countries, and review matches
+
+- Replace the fixed period picker with a two-handle range slider using five-year boundaries, inclusive end-year labels and a current-year endpoint. Dragging previews the selection and only commits on release. Existing fixed/rolling selections migrate to the enclosing five-year range.
+- Add 150,000 and 200,000 minimum-vote thresholds.
+- Select several excluded production countries from a searchable dropdown. Wikidata supplies the dynamic country directory and observed historical origins; cached names and starter options work offline. Exclude any co-production with a selected origin. Existing India preference migrates, and selecting no countries disables the origin filter. Apply changes together without downloading IMDb data again.
+- **Review match** is now a clickable status. Inspect the possible title/year or provider candidates, their paths, file sizes and Finder links. Explicitly confirm a group to assign its IMDb ID through the Movies tab's existing library writer; a stale, changed, or already identified group is rejected instead of overwritten. No video files are modified.
+
 ## v0.9.0 — Top Movies and compact ratings
 
 - A new **Top Movies** tab downloads the official IMDb non-commercial title and ratings datasets on first use and builds a compact local catalog of non-adult feature films with at least 1,000 votes. No IMDb datasets are bundled or redistributed. The default Top 1,000 uses at least 10,000 votes, with adjustable list sizes up to 10,000 and adjustable vote thresholds, all years, rolling 10/20/30 calendar-year windows and individual decades. Rankings use IMDb's dataset rating, then vote count, then title ID (not the IMDb Top 250 algorithm).

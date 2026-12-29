@@ -4,13 +4,19 @@ import MindCore
 
 @main
 struct MINDApp: App {
+    @State private var tab = 0
+    @State private var reviewMovie: TopMovie?
     var body: some Scene {
         WindowGroup("MIND — Media Index") {
-            TabView {
-                InventoryView().tabItem { Label("Storage", systemImage: "externaldrive") }
-                MoviesView().tabItem { Label("Movies", systemImage: "film") }
-                TopMoviesView().tabItem { Label("Top Movies", systemImage: "star") }
-                DuplicatesView().tabItem { Label("Duplicates", systemImage: "square.on.square") }
+            TabView(selection: $tab) {
+                InventoryView().tabItem { Label("Storage", systemImage: "externaldrive") }.tag(0)
+                MoviesView(reviewMovie: $reviewMovie, onReviewClosed: { tab = 2 })
+                    .tabItem { Label("Movies", systemImage: "film") }.tag(1)
+                TopMoviesView { movie in
+                    reviewMovie = movie
+                    tab = 1
+                }.tabItem { Label("Top Movies", systemImage: "star") }.tag(2)
+                DuplicatesView().tabItem { Label("Duplicates", systemImage: "square.on.square") }.tag(3)
             }
         }
             .defaultSize(width: 1080, height: 680)

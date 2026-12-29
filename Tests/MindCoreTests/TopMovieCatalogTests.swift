@@ -110,4 +110,56 @@ final class TopMovieCatalogTests: XCTestCase {
         XCTAssertEqual(CurationLookup.applyReception(scores, to: &film), 1)
         XCTAssertEqual(film.ratings.first(where: { $0.source == .letterboxd }), manual)
     }
+
+    func testYearRangeFiveYearBoundariesAndMigration() {
+        let decade = MovieYearRange(stored: "", legacyPeriod: 1970, currentYear: 2026)
+        XCTAssertEqual(decade.years, 1970...1979)
+        let rolling = MovieYearRange(stored: "", legacyPeriod: -30, currentYear: 2026)
+        XCTAssertEqual(rolling.years, 1995...2026)
+        XCTAssertEqual(rolling.stored, "1995:0")
+        XCTAssertEqual(MovieYearRange(stored: rolling.stored, legacyPeriod: 0, currentYear: 2027).years, 1995...2027)
+        let cross = MovieYearRange(lower: 1995, upperExclusive: 1985, currentYear: 2026)
+        XCTAssertEqual(cross.years, 1995...1999)
+        let all = MovieYearRange(stored: "", legacyPeriod: 0, currentYear: 2026)
+        XCTAssertEqual(all.years, 1870...2026)
+    }
+
+    func testMultiCountrySelectionMigrationAndCoProductions() {
+        XCTAssertEqual(MovieCountryCatalog.selection(stored: "unset", legacyExcludeIndia: true), ["Q668"])
+        XCTAssertTrue(MovieCountryCatalog.selection(stored: "", legacyExcludeIndia: true).isEmpty)
+        let selected = MovieCountryCatalog.selection(stored: "Q668,Q30,invalid", legacyExcludeIndia: false)
+        XCTAssertEqual(selected, ["Q668", "Q30"])
+        let films = (1...4).map { movie($0) }
+        let origins = [
+            films[0].id: MovieOrigin(countries: ["Q30", "Q142"]),
+            films[1].id: MovieOrigin(countries: ["Q668"]),
+            films[2].id: MovieOrigin(countries: ["Q183"]),
+            films[3].id: MovieOrigin(countries: [])
+        ]
+        let result = TopMovieRanking.plan(candidates: films, limit: 10, origins: origins,
+                                          excludedCountries: selected, includeUnknown: false)
+        XCTAssertEqual(result.rows.map(\.id), [films[2].id])
+        XCTAssertEqual(result.excludedOrigin, 2)
+        XCTAssertEqual(result.unknown, 1)
+        XCTAssertTrue(result.pending.isEmpty)
+    }
+
+    func testReviewCandidatesAndConfirmationRequireFreshUnidentifiedGroup() throws {
+        let ranked = movie(7, "Example", year: 1995)
+        let file = MediaVersion(path: "/Volumes/Archive/Example.1995.mkv", bytes: 42)
+        var library = MovieLibrary()
+        let film = Film(title: "Example", year: 1995, versions: [file])
+        library.films = [film]
+        let candidates = MovieOwnership(library: library).reviewCandidates(for: ranked)
+        let candidate = try XCTUnwrap(candidates.first)
+        XCTAssertEqual(candidate.id, film.id)
+        XCTAssertEqual(candidate.versions, [file])
+        var changed = library
+        changed.films[0].versions.append(MediaVersion(path: "/Volumes/Another/Example.mp4", bytes: 10))
+        XCTAssertFalse(changed.confirmTopMovie(ranked, candidate: candidate))
+        XCTAssertTrue(library.confirmTopMovie(ranked, candidate: candidate))
+        XCTAssertEqual(library.films[0].imdbID, ranked.id)
+        XCTAssertEqual(MovieOwnership(library: library).status(for: ranked), .indexed)
+        XCTAssertFalse(library.confirmTopMovie(movie(8, "Example", year: 1995), candidate: candidate))
+    }
 }

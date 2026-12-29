@@ -3,6 +3,8 @@ import SwiftUI
 import MindCore
 
 struct MoviesView: View {
+    @Binding var reviewMovie: TopMovie?
+    let onReviewClosed: () -> Void
     @State private var library = MovieLibrary()
     @State private var selected: UUID?
     @State private var search = ""
@@ -134,6 +136,17 @@ struct MoviesView: View {
             return true
         }
         catch { status = "Could not save library: \(error.localizedDescription)"; return false }
+    }
+    private func confirmReview(_ movie: TopMovie, _ candidate: TopMovieReviewCandidate) -> Bool {
+        guard loaded, !loadFailed, !exclusiveBusy else { return false }
+        var next = library
+        guard next.confirmTopMovie(movie, candidate: candidate),
+              let index = next.films.firstIndex(where: { $0.id == candidate.id }) else { return false }
+        imdbRatingsIndex?.apply(to: &next.films[index])
+        guard persist(next) else { return false }
+        selected = candidate.id
+        reviewMovie = nil
+        return true
     }
     private func selectFile(_ message: String, directories: Bool = false) -> URL? {
         let panel = NSOpenPanel()
@@ -817,6 +830,11 @@ struct MoviesView: View {
                 Text("Information courtesy of IMDb (https://www.imdb.com). Used with permission. Local personal-use imports only.")
                     .font(.caption2).foregroundStyle(.secondary)
             }.padding(16)
+        }
+        .sheet(item: $reviewMovie, onDismiss: onReviewClosed) { movie in
+            TopMovieReviewSheet(movie: movie, candidates: MovieOwnership(library: library).reviewCandidates(for: movie),
+                                ready: loaded, canConfirm: !loadFailed && !exclusiveBusy,
+                                confirm: { confirmReview(movie, $0) }, close: { reviewMovie = nil })
         }
         .sheet(isPresented: $showDrivePicker) {
             DriveScanPicker(sources: driveSources, notices: driveNotices) { chosen in
