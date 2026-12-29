@@ -10,13 +10,18 @@ public struct CurationSuggestion: Equatable, Identifiable {
     public let wikidataURL: URL
     public let officialURL: URL
     public var id: String { kind.id }
+    /// The observed statement is a community-data signal, not primary-source verification.
+    public var automaticTag: CurationTag {
+        CurationTag(automatic: kind, reason: detail, evidence: wikidataURL, official: officialURL,
+                    provenance: "Wikidata · automatic, not independently verified")
+    }
 }
 
 public enum CurationLookup {
     private struct ResultSet: Decodable {
         struct Results: Decodable { let bindings: [Row] }
         struct Term: Decodable { let value: String }
-        struct Row: Decodable { let film: Term; let kind: Term?; let value: Term? }
+        struct Row: Decodable { let film: Term; let kind: Term?; let value: Term?; let imdb: Term? }
         let results: Results
     }
 
@@ -28,45 +33,112 @@ public enum CurationLookup {
         ("Q154590", .berlinGoldenBear, "Golden Bear")
     ]
 
+    private static let collections: [(label: String, kind: CurationKind)] = [
+        ("Warner Archive Collection", .warnerArchive),
+        ("Masters of Cinema", .mastersOfCinema),
+        ("Arrow Video", .arrowVideo),
+        ("Kino Lorber Studio Classics", .kinoClassics),
+        ("Shout Select", .shoutSelect),
+        ("BFI Flipside", .bfiFlipside)
+    ]
+
     public static func request(for imdbID: String) throws -> URLRequest {
-        guard MovieIdentity.validIMDbID(imdbID), imdbID.utf8.allSatisfy({ (48...57).contains($0) || $0 == 116 }),
-              imdbID.count <= 20 else { throw MovieError.invalid("A confirmed IMDb title ID is required.") }
+        try request(for: [imdbID])
+    }
+
+    public static func request(for imdbIDs: [String]) throws -> URLRequest {
+        guard !imdbIDs.isEmpty, imdbIDs.count <= AutomaticCuration.batchSize,
+              imdbIDs.allSatisfy({ MovieIdentity.validIMDbID($0) && $0.utf8.allSatisfy({ (48...57).contains($0) || $0 == 116 }) && $0.count <= 18 }) else {
+            throw MovieError.invalid("Confirmed IMDb title IDs are required.")
+        }
+        let ids = Set(imdbIDs).sorted().map { "\"" + $0 + "\"" }.joined(separator: " ")
         let awardIDs = prizes.map { "wd:" + $0.id }.joined(separator: " ")
+        let labels = collections.map { "\"" + $0.label + "\"@en" }.joined(separator: " ")
         let query = """
         PREFIX wd: <http://www.wikidata.org/entity/>
         PREFIX wdt: <http://www.wikidata.org/prop/direct/>
-        SELECT DISTINCT ?film ?kind ?value WHERE {
-          ?film wdt:P345 "\(imdbID)" .
+        PREFIX p: <http://www.wikidata.org/prop/>
+        PREFIX ps: <http://www.wikidata.org/prop/statement/>
+        PREFIX pq: <http://www.wikidata.org/prop/qualifier/>
+        PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+        PREFIX wikibase: <http://wikiba.se/ontology#>
+        SELECT DISTINCT ?imdb ?film ?kind ?value WHERE {
+          VALUES ?imdb { \(ids) }
+          ?film wdt:P345 ?imdb .
           OPTIONAL {
             { ?film wdt:P9584 ?value . BIND("criterionID" AS ?kind) }
             UNION { ?film wdt:P12279 ?value . BIND("criterionSpine" AS ?kind) }
             UNION { VALUES ?value { \(awardIDs) } ?film wdt:P166 ?value . BIND("award" AS ?kind) }
             UNION { VALUES ?value { wd:Q102427 wd:Q131520 } ?film wdt:P1411 ?value . BIND("nomination" AS ?kind) }
             UNION { ?film (wdt:P1435|wdt:P166) wd:Q823422 . BIND("registry" AS ?kind) BIND("National Film Registry" AS ?value) }
+            UNION {
+              ?film (wdt:P750|wdt:P179) ?collection .
+              ?collection rdfs:label ?value .
+              VALUES ?value { \(labels) }
+              BIND("collection" AS ?kind)
+            }
+            UNION {
+              ?film p:P444 ?review .
+              ?review ps:P444 ?value ; pq:P447 wd:Q1202529 .
+              FILTER NOT EXISTS { ?review wikibase:rank wikibase:DeprecatedRank }
+              BIND("fbwScore" AS ?kind)
+            }
+            UNION { ?film wdt:P12684 ?value . BIND("fbwID" AS ?kind) }
           }
         }
-        LIMIT 101
+        LIMIT \(100 * imdbIDs.count + 1)
         """
         var components = URLComponents(string: "https://query.wikidata.org/sparql")!
         components.queryItems = [URLQueryItem(name: "query", value: query), URLQueryItem(name: "format", value: "json")]
         guard let url = components.url else { throw MovieError.invalid("Could not construct curation lookup.") }
         var request = URLRequest(url: url, timeoutInterval: 30)
         request.setValue("application/sparql-results+json", forHTTPHeaderField: "Accept")
-        request.setValue("MIND/0.3 (https://github.com/zentreq/mind)", forHTTPHeaderField: "User-Agent")
+        request.setValue("MIND/0.8.2 (https://github.com/zentreq/mind)", forHTTPHeaderField: "User-Agent")
         return request
     }
 
-    public static func lookup(imdbID: String) async throws -> [CurationSuggestion] {
-        let (data, response) = try await URLSession.shared.data(for: request(for: imdbID))
+    private static func fetch(_ request: URLRequest) async throws -> Data {
+        let (data, response) = try await URLSession.shared.data(for: request)
         guard let response = response as? HTTPURLResponse, response.statusCode == 200,
-              response.url?.host == "query.wikidata.org", data.count <= 1_000_000 else {
-            throw MovieError.invalid("Wikidata lookup unavailable. Try again later or use an official source.")
+              response.url?.host == "query.wikidata.org", data.count <= 2_000_000 else {
+            throw MovieError.invalid("Wikidata lookup unavailable. Try again later.")
         }
+        return data
+    }
+
+    public static func lookup(imdbID: String) async throws -> [CurationSuggestion] {
+        let data = try await fetch(request(for: imdbID))
         return try parse(data)
     }
 
-    public static func parse(_ data: Data) throws -> [CurationSuggestion] {
+    public static func lookup(imdbIDs: [String]) async throws -> [String: [CurationSuggestion]] {
+        let data = try await fetch(request(for: imdbIDs))
+        return try parseBatch(data, ids: imdbIDs)
+    }
+
+    public static func parseBatch(_ data: Data, ids: [String]) throws -> [String: [CurationSuggestion]] {
         let rows = try JSONDecoder().decode(ResultSet.self, from: data).results.bindings
+        let expected = Set(ids)
+        guard rows.count <= 100 * expected.count,
+              rows.allSatisfy({ $0.imdb.map { expected.contains($0.value) } == true }) else {
+            throw MovieError.invalid("Incomplete or unexpected curation batch response.")
+        }
+        let grouped = Dictionary(grouping: rows, by: { $0.imdb!.value })
+        var result: [String: [CurationSuggestion]] = [:]
+        for id in expected {
+            let filmRows = grouped[id] ?? []
+            // Ambiguous identities are not automatically tagged.
+            if Set(filmRows.map { $0.film.value }).count > 1 { result[id] = []; continue }
+            result[id] = try parseRows(filmRows)
+        }
+        return result
+    }
+
+    public static func parse(_ data: Data) throws -> [CurationSuggestion] {
+        try parseRows(JSONDecoder().decode(ResultSet.self, from: data).results.bindings)
+    }
+
+    private static func parseRows(_ rows: [ResultSet.Row]) throws -> [CurationSuggestion] {
         let entities = Set(rows.map { $0.film.value })
         guard rows.count <= 100, entities.count <= 1 else {
             throw MovieError.invalid("Ambiguous or incomplete Wikidata result; verify the identity manually.")
@@ -95,7 +167,7 @@ public enum CurationLookup {
             let detail = spines.isEmpty
                 ? "Wikidata lists a Criterion film ID; a numbered Collection release has not been established."
                 : "Wikidata reports Criterion spine number(s): " + spines.joined(separator: ", ") + ". Verify the release and edition."
-            add(.criterion, detail + " Your local copy’s edition is unknown.", filmPage)
+            add(spines.isEmpty ? .criterionCatalog : .criterion, detail + " Your local copy’s edition is unknown.", filmPage)
         }
         let awards = Set(values("award"))
         let nominations = Set(values("nomination"))
@@ -112,6 +184,18 @@ public enum CurationLookup {
         if values("registry").contains("National Film Registry") {
             add(.registry, "Wikidata reports National Film Registry designation. Verify the official induction year.")
         }
+        for collection in collections where values("collection").contains(collection.label) {
+            add(collection.kind, "Wikidata explicitly lists \(collection.label) as distributor or series. Local edition unknown; check the official collection.")
+        }
+        let scores = Set(values("fbwScore").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let recognized = scores.intersection(["wertvoll", "besonders wertvoll"])
+        let fbwIDs = values("fbwID").filter { $0.range(of: #"^[a-zA-Z0-9_-]{1,160}$"#, options: .regularExpression) != nil }
+        if recognized.count == 1, let rating = recognized.first {
+            let link = fbwIDs.count == 1 ? URL(string: "https://www.fbw-filmbewertung.com/film/" + fbwIDs[0]) : nil
+            add(rating == "wertvoll" ? .fbw : .fbwSpecial,
+                "Wikidata reports the FBW distinction: Prädikat " + rating + ". Verify the source film page.", link)
+        }
         return found
     }
 }
+

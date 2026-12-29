@@ -62,8 +62,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>MIND</string>
 <key>CFBundleIconFile</key><string>MIND.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.8.1</string>
-<key>CFBundleVersion</key><string>13</string>
+<key>CFBundleShortVersionString</key><string>0.8.2</string>
+<key>CFBundleVersion</key><string>14</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSRemovableVolumesUsageDescription</key><string>Inspect connected storage when you refresh the inventory.</string>
 <key>NSNetworkVolumesUsageDescription</key><string>Inspect mounted network shares when you refresh the inventory.</string>
@@ -90,3 +90,4 @@ mv "$zip" "dist/MIND-macos-$arch.zip"
 publishing=false
 echo "Packaged dist/MIND-macos-$arch.zip (ad-hoc signed, not notarized)"
 echo "Verified bundled VDF: dist/MIND.app/Contents/Resources/VDF-engine/vdf-cli"
+

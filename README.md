@@ -2,6 +2,13 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.8.2 — Automatic collection, archive and cultural tags
+
+- **Automatic curation** is enabled by default for recognized movies and runs independently of indexing, matching and ratings. It backfills the existing index, checks newly identified movies, saves an identity-bound checkpoint even for zero results, and rechecks after 30 days. Pause or disable it; **Check curation** resumes, and **Refresh curation** rechecks existing matches without reindexing media. Only confirmed IMDb IDs are sent to public Wikidata in small, paced batches. Temporary service failures are retried; no file paths or media are sent.
+- **Warner Archive Collection:** exact normalized title and release-year matches against UCLA's public historical [2013 Warner Archive DVD inventory](https://www.cinema.ucla.edu/sites/default/files/WAC_2013.pdf) (2011 fallback). The PDF is downloaded and parsed locally using PDFKit, cached for 30 days, and not redistributed. The source's collection is incomplete and historical; it is not Warner's current complete catalog. The tag links to its evidence and [official Warner collection](https://www.warnerbros.com/collections/warner-archive).
+- Wikidata also supplies explicit Criterion film IDs and spine numbers, official FBW score statements qualified by FBW as issuer, National Film Registry designations, selected Oscars and festival prizes, and explicit exact-label distribution/series statements for Warner Archive, Masters of Cinema, Arrow Video, Kino Lorber Studio Classics, Shout Select and BFI Flipside, where recorded. Catalog-only Criterion listings remain distinct from numbered releases. Missing data is not proof of non-membership. Other festival prizes and Sight & Sound polls remain manual/reviewed imports.
+- Tags show evidence, provenance, source link and check date; community data is not independently verified. Existing manually reviewed tags are preserved, and collections refer to a movie rather than the edition of a local file. Tags are visible in movie rows and the Curation filter. Nothing is moved or deleted automatically.
+
 ## v0.8.1 — Concurrent indexing, matching and ratings
 
 - Index drives/folders and identify movies at the same time. Each job has its own progress and pause control. Matching picks up newly indexed movies and rechecks groups whose file versions changed. Checkpoints, identities and existing ratings survive updates.
@@ -137,3 +144,4 @@ The CLI integration exposes existing VDF matching modes, but full desktop VDF fe
 MIND is free and open-source software under [AGPL-3.0-or-later](LICENSE).
 See [NOTICE](NOTICE) for upstream attribution and third-party data terms.
 The packaged app includes the unmodified VDF v4.2.0 CLI and its corresponding source; its source and releases also remain available from the upstream project.
+

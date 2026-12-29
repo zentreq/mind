@@ -19,9 +19,21 @@ struct MoviesView: View {
     @State private var imdbRatingsIndex: IMDbRatingIndex?
     @State private var ratingsLoading = false
     @State private var ratingsStatus = ""
+    // Curation is on by default because it uses the already-recognized IMDb ID.
+    // The preference is persistent, and the user may pause or disable it.
+    @AppStorage("mind.autoCuration") private var autoCuration = true
+    @AppStorage("mind.curationPaused") private var curationPaused = false
+    @State private var curating = false
+    @State private var curationFailed = false
+    @State private var curationStatus = ""
+    @State private var curationDone = 0
+    @State private var curationTotal = 0
+    @State private var archiveIndex: WarnerArchiveIndex?
+    @State private var archiveAttempted = false
+    @State private var archiveStatus = ""
     // Imports and destructive catalog operations remain exclusive. Indexing and
     // matching can run together, committing fresh snapshots on the main actor.
-    private var busy: Bool { exclusiveBusy || discoveringDrives || showDrivePicker || scanControl != nil || linking || ratingsLoading }
+    private var busy: Bool { exclusiveBusy || discoveringDrives || showDrivePicker || scanControl != nil || linking || ratingsLoading || curating }
     private var indexLocked: Bool { exclusiveBusy || discoveringDrives || scanControl != nil || showDrivePicker }
     private var matchingLocked: Bool { exclusiveBusy || linking }
     @State private var status = "Select a movie folder to index."
@@ -95,6 +107,7 @@ struct MoviesView: View {
             scanTotal = 0
             scanCurrent = MovieScanProgressDisplay()
             indexStatus = ""; matchingStatus = ""
+            curationStatus = ""; curationDone = 0; curationTotal = 0
             linksDone = 0; linksTotal = 0
             search = ""
             kindFilter = nil
@@ -114,7 +127,12 @@ struct MoviesView: View {
     @discardableResult
     private func persist(_ next: MovieLibrary) -> Bool {
         guard !loadFailed else { return false }
-        do { try next.save(); library = next; return true }
+        do {
+            try next.save()
+            library = next
+            offerAutomaticCuration()
+            return true
+        }
         catch { status = "Could not save library: \(error.localizedDescription)"; return false }
     }
     private func selectFile(_ message: String, directories: Bool = false) -> URL? {
@@ -390,6 +408,9 @@ struct MoviesView: View {
                                                           input: entry.input, tags: entry.tags, apple: entry.apple) { attached += 1 }
                             else if !choices.isEmpty && next.films[index].imdbID == nil { suggested += 1 }
                             imdbRatingsIndex?.apply(to: &next.films[index])
+                            if autoCuration && !curationPaused, let archiveIndex, let tag = archiveIndex.tag(for: next.films[index]) {
+                                AutomaticCuration.add(tag, to: &next.films[index])
+                            }
                             checked[entry.work.id] = MovieMetadataWork(next.films[index])
                         }
                         guard persist(next) else { failure = true; break }
@@ -451,6 +472,150 @@ struct MoviesView: View {
             } catch {
                 ratingsStatus = "IMDb ratings unavailable: " + error.localizedDescription
             }
+        }
+    }
+
+    private func offerAutomaticCuration() {
+        guard loaded, !loadFailed, !exclusiveBusy, !curating, autoCuration, !curationPaused, !curationFailed else { return }
+        guard library.films.contains(where: AutomaticCuration.eligible) else { return }
+        if !archiveAttempted || !AutomaticCuration.pending(in: library, priority: selected).isEmpty {
+            startCuration()
+        } else if curationStatus.isEmpty {
+            curationStatus = "Curation up to date for recognized movies."
+        }
+    }
+
+    private func startCuration(force: Bool = false) {
+        guard loaded, !loadFailed, !exclusiveBusy, !curating else { return }
+        guard library.films.contains(where: AutomaticCuration.eligible) else {
+            curationStatus = "Waiting for recognized movies…"
+            return
+        }
+        autoCuration = true
+        curationPaused = false
+        curationFailed = false
+        curating = true
+        curationDone = 0
+        curationTotal = 0
+        Task { @MainActor in
+            defer { curating = false }
+            if force {
+                var next = library
+                for index in next.films.indices { next.films[index].curationCheckpoint = nil }
+                guard persist(next) else {
+                    curationStatus = "Curation paused: could not save checkpoint."
+                    curationPaused = true
+                    return
+                }
+                archiveAttempted = false
+            }
+            if !archiveAttempted && !curationPaused && autoCuration {
+                archiveAttempted = true
+                curationStatus = "Loading Warner Archive's historical UCLA inventory…"
+                do {
+                    archiveIndex = try await WarnerArchiveIndex.load(force: force)
+                    archiveStatus = "UCLA Warner Archive: \(archiveIndex?.count ?? 0) catalog titles"
+                } catch {
+                    archiveStatus = "UCLA archive unavailable · Refresh curation to retry"
+                }
+                if curationPaused || !autoCuration {
+                    archiveAttempted = false
+                }
+                if !curationPaused && autoCuration, let archiveIndex {
+                    // Local, exact title/year backfill of ALL recognized movies,
+                    // including those already checked through Wikidata.
+                    var next = library
+                    var added = 0
+                    for index in next.films.indices {
+                        if let tag = archiveIndex.tag(for: next.films[index]),
+                           AutomaticCuration.add(tag, to: &next.films[index]) { added += 1 }
+                    }
+                    if added > 0 && !persist(next) {
+                        curationStatus = "Curation paused: could not save Warner Archive matches."
+                        curationPaused = true
+                        return
+                    }
+                }
+            }
+            var newTags = 0
+            var consecutiveErrors = 0
+            // Recompute after each request to include movies recognized while
+            // indexing/matching is still progressing. No stale catalog snapshots.
+            while autoCuration && !curationPaused {
+                let pending = AutomaticCuration.pending(in: library, priority: selected)
+                let total = Set(library.films.filter(AutomaticCuration.eligible).compactMap(\.imdbID)).count
+                curationTotal = total
+                curationDone = max(0, total - pending.count)
+                guard !pending.isEmpty else { break }
+                let ids = Array(pending.prefix(AutomaticCuration.batchSize))
+                curationStatus = "Checking collections and distinctions · \(curationDone.formatted()) / \(total.formatted())"
+                do {
+                    let result = try await CurationLookup.lookup(imdbIDs: ids)
+                    var next = library
+                    for index in next.films.indices {
+                        guard let id = next.films[index].imdbID, let suggestions = result[id], AutomaticCuration.eligible(next.films[index]) else { continue }
+                        // Prefer the actual archive inventory over community data.
+                        if let archiveIndex, let tag = archiveIndex.tag(for: next.films[index]),
+                           AutomaticCuration.add(tag, to: &next.films[index]) { newTags += 1 }
+                        newTags += AutomaticCuration.apply(imdbID: id, suggestions: suggestions, to: &next.films[index])
+                    }
+                    guard persist(next) else { throw MovieError.invalid("Could not save curation checkpoint.") }
+                    consecutiveErrors = 0
+                    curationDone = max(0, total - AutomaticCuration.pending(in: library).count)
+                    curationStatus = "Curation · \(curationDone.formatted()) / \(total.formatted()) checked · \(newTags.formatted()) new tags"
+                } catch {
+                    consecutiveErrors += 1
+                    if curationPaused || !autoCuration { break }
+                    if consecutiveErrors >= 3 {
+                        // Transient network errors block only this session.
+                        // A fresh launch resumes automatically.
+                        curationFailed = true
+                        curationStatus = "Curation temporarily unavailable: " + error.localizedDescription + " · Check curation to retry"
+                        return
+                    }
+                    curationStatus = "Curation service unavailable; retrying…"
+                    try? await Task.sleep(nanoseconds: UInt64(consecutiveErrors * 8) * 1_000_000_000)
+                    continue
+                }
+                // Respect the public query service; one small batch at a time.
+                if !curationPaused && autoCuration {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                }
+            }
+            if curationPaused || !autoCuration {
+                curationStatus = "Curation paused · saved results retained."
+            } else {
+                curationStatus = "Curation up to date · \(curationDone.formatted()) recognized movies checked"
+            }
+        }
+    }
+
+    private var curationControls: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Toggle("Automatic curation", isOn: Binding(
+                    get: { autoCuration },
+                    set: { enabled in
+                        autoCuration = enabled
+                        curationPaused = !enabled
+                        if enabled { offerAutomaticCuration() }
+                    }
+                )).toggleStyle(.checkbox).disabled(exclusiveBusy || curating)
+                    .help("Check recognized IMDb IDs against public collection and award records. No file paths or media are sent.")
+                if curating {
+                    Button(curationPaused ? "Pausing…" : "Pause curation") { curationPaused = true }.disabled(curationPaused)
+                } else {
+                    Button("Check curation") { startCuration() }.disabled(exclusiveBusy || loadFailed || !loaded)
+                    Button("Refresh curation") { startCuration(force: true) }.disabled(exclusiveBusy || loadFailed || !loaded)
+                }
+                Spacer()
+                Text("\(library.films.filter { !$0.tags.isEmpty }.count.formatted()) tagged").font(.caption).foregroundStyle(.secondary)
+            }
+            if curating && curationTotal > 0 {
+                ProgressView(value: Double(curationDone), total: Double(max(1, curationTotal)))
+            }
+            if !curationStatus.isEmpty { Text(curationStatus).font(.caption).foregroundStyle(.secondary) }
+            if !archiveStatus.isEmpty { Text(archiveStatus).font(.caption2).foregroundStyle(.secondary) }
         }
     }
 
@@ -627,6 +792,7 @@ struct MoviesView: View {
                 Divider()
                 metadataControls
                 ratingsControls
+                curationControls
                 Divider()
                 if let selected, let film = library.films.first(where: { $0.id == selected }) {
                     FilmEditor(film: film, editingLocked: busy || loadFailed, imdbCacheLoaded: imdbRatingsIndex != nil) { edited in
@@ -634,6 +800,9 @@ struct MoviesView: View {
                         if let index = library.films.firstIndex(where: { $0.id == edited.id }) {
                             var next = library; next.films[index] = edited
                             imdbRatingsIndex?.apply(to: &next.films[index])
+                            if autoCuration && !curationPaused, let archiveIndex, let tag = archiveIndex.tag(for: next.films[index]) {
+                                AutomaticCuration.add(tag, to: &next.films[index])
+                            }
                             persist(next)
                         }
                     }.id(film.id.uuidString + "|" + (film.year.map(String.init) ?? ""))
@@ -665,6 +834,7 @@ struct MoviesView: View {
                     indexStatus = "An unfinished indexing job was saved. Resume indexing to continue."
                 }
                 offerAutomaticMetadata()
+                offerAutomaticCuration()
             }
             catch { loadFailed = true; status = "Library could not be read; editing disabled to protect the existing file. \(error.localizedDescription)" }
         }
@@ -733,6 +903,7 @@ struct FilmEditor: View {
             next.imdbID = nil
             next.ratings = []
             next.tags = []
+            next.curationCheckpoint = nil
             clearCurationLookup()
         }
         next.title = clean; next.year = parsed
@@ -798,6 +969,82 @@ struct FilmEditor: View {
         }
     }
 
+    private var curationDetail: some View {
+    GroupBox("Cultural & archival value") {
+        VStack(alignment: .leading, spacing: 8) {
+            if let stamp = film.curationCheckpoint, stamp.imdbID == film.imdbID {
+                Text("Automatically checked " + stamp.checked.formatted(date: .abbreviated, time: .omitted))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if film.imdbID != nil {
+                Text("Waiting for automatic curation.").font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(film.tags) { existing in
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading) {
+                        Text(existing.kind.rawValue).fontWeight(.medium)
+                        Text(existing.reason).font(.callout)
+                        if let provenance = existing.provenance {
+                            Text(provenance).font(.caption2).foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            if let text = existing.url, let url = URL(string: text) {
+                                Link(existing.isAutomatic ? "Evidence" : "User-supplied evidence", destination: url)
+                            }
+                            if let text = existing.officialURL, let url = URL(string: text) {
+                                Link("Official collection / award", destination: url)
+                            }
+                        }.font(.caption)
+                    }
+                    Spacer()
+                    Button(role: .destructive) { var next = film; next.tags.removeAll { $0.kind == existing.kind }; save(next) } label: { Image(systemName: "xmark.circle") }.buttonStyle(.borderless).disabled(editingLocked)
+                }
+            }
+            Divider()
+            HStack {
+                Button(action: findCuration) { Label("Find curation leads", systemImage: "magnifyingglass") }
+                    .disabled(film.imdbID == nil || lookingUp)
+                if lookingUp { ProgressView().controlSize(.small) }
+            }
+            Text(film.imdbID == nil ? "Confirm the IMDb identity first." : "Optional query to Wikidata sends the confirmed IMDb ID only, not filenames, paths or scores.")
+                .font(.caption).foregroundStyle(.secondary)
+            if !lookupNotice.isEmpty { Text(lookupNotice).font(.caption).foregroundStyle(.secondary) }
+            ForEach(suggestions) { suggestion in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(suggestion.kind.rawValue).fontWeight(.medium)
+                    Text(suggestion.detail).font(.caption)
+                    HStack {
+                        Link("Wikidata lead", destination: suggestion.wikidataURL)
+                        Link("Check official source", destination: suggestion.officialURL)
+                        Spacer()
+                        Button("Review tag") {
+                            tag = suggestion.kind
+                            reason = ""; evidenceURL = ""
+                            notice = "Confirm the primary source; enter the specific award or edition and its evidence URL."
+                        }
+                    }.font(.caption)
+                }.padding(6).background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+            }
+            if !film.tags.isEmpty {
+                Label("Archive priority: preserve the best available version; review before cleanup.", systemImage: "archivebox")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Picker("Tag", selection: $tag) { ForEach(CurationKind.allCases) { Text($0.rawValue).tag($0) } }.disabled(editingLocked)
+            if let official = tag.officialSource {
+                Link("Open official source", destination: official)
+                Text(tag.evidenceGuidance).font(.caption).foregroundStyle(.secondary)
+            }
+            TextField("Reason / source confirmation", text: $reason).disabled(editingLocked)
+            TextField("Evidence URL (required for official distinctions)", text: $evidenceURL).disabled(editingLocked)
+            Button("Add curation tag") {
+                guard let value = CurationTag(kind: tag, reason: reason, url: evidenceURL.isEmpty ? nil : evidenceURL) else { notice = "A reason is required; official distinctions also need an appropriate source page."; return }
+                var next = film; next.tags.removeAll { $0.kind == tag }; next.tags.append(value); save(next)
+                reason = ""; evidenceURL = ""; notice = ""
+            }.disabled(editingLocked)
+            Text("Automatic tags link to evidence and distinguish archive inventories from community data. Missing tags do not establish non-membership. A collection tag refers to the movie, not the edition of your local file.").font(.caption).foregroundStyle(.secondary)
+        }.padding(5)
+    }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -852,63 +1099,7 @@ struct FilmEditor: View {
                 if let id = film.imdbID, MovieIdentity.validIMDbID(id) {
                     LiveLetterboxdRating(imdbID: id)
                 }
-                GroupBox("Cultural & archival value") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(film.tags) { existing in
-                            HStack(alignment: .top) {
-                                VStack(alignment: .leading) {
-                                    Text(existing.kind.rawValue).fontWeight(.medium)
-                                    Text(existing.reason).font(.callout)
-                                    if let text = existing.url, let url = URL(string: text) { Link("User-supplied evidence", destination: url).font(.caption) }
-                                }
-                                Spacer()
-                                Button(role: .destructive) { var next = film; next.tags.removeAll { $0.kind == existing.kind }; save(next) } label: { Image(systemName: "xmark.circle") }.buttonStyle(.borderless).disabled(editingLocked)
-                            }
-                        }
-                        Divider()
-                        HStack {
-                            Button(action: findCuration) { Label("Find curation leads", systemImage: "magnifyingglass") }
-                                .disabled(film.imdbID == nil || lookingUp)
-                            if lookingUp { ProgressView().controlSize(.small) }
-                        }
-                        Text(film.imdbID == nil ? "Confirm the IMDb identity first." : "Optional query to Wikidata sends the confirmed IMDb ID only, not filenames, paths or scores.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if !lookupNotice.isEmpty { Text(lookupNotice).font(.caption).foregroundStyle(.secondary) }
-                        ForEach(suggestions) { suggestion in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(suggestion.kind.rawValue).fontWeight(.medium)
-                                Text(suggestion.detail).font(.caption)
-                                HStack {
-                                    Link("Wikidata lead", destination: suggestion.wikidataURL)
-                                    Link("Check official source", destination: suggestion.officialURL)
-                                    Spacer()
-                                    Button("Review tag") {
-                                        tag = suggestion.kind
-                                        reason = ""; evidenceURL = ""
-                                        notice = "Confirm the primary source; enter the specific award or edition and its evidence URL."
-                                    }
-                                }.font(.caption)
-                            }.padding(6).background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
-                        }
-                        if !film.tags.isEmpty {
-                            Label("Archive priority: preserve the best available version; review before cleanup.", systemImage: "archivebox")
-                                .font(.callout).foregroundStyle(.secondary)
-                        }
-                        Picker("Tag", selection: $tag) { ForEach(CurationKind.allCases) { Text($0.rawValue).tag($0) } }.disabled(editingLocked)
-                        if let official = tag.officialSource {
-                            Link("Open official source", destination: official)
-                            Text(tag.evidenceGuidance).font(.caption).foregroundStyle(.secondary)
-                        }
-                        TextField("Reason / source confirmation", text: $reason).disabled(editingLocked)
-                        TextField("Evidence URL (required for official distinctions)", text: $evidenceURL).disabled(editingLocked)
-                        Button("Add curation tag") {
-                            guard let value = CurationTag(kind: tag, reason: reason, url: evidenceURL.isEmpty ? nil : evidenceURL) else { notice = "A reason is required; official distinctions also need an appropriate source page."; return }
-                            var next = film; next.tags.removeAll { $0.kind == tag }; next.tags.append(value); save(next)
-                            reason = ""; evidenceURL = ""; notice = ""
-                        }.disabled(editingLocked)
-                        Text("Official selections, awards and preservation distinctions are user-confirmed and source-linked. Wikidata leads are not verified tags. Other tags are personal curation, not awards.").font(.caption).foregroundStyle(.secondary)
-                    }.padding(5)
-                }
+                curationDetail
                 if !notice.isEmpty { Text(notice).foregroundStyle(.orange).font(.callout) }
                 GroupBox("File versions — unverified") {
                     VStack(alignment: .leading, spacing: 8) {
@@ -957,6 +1148,10 @@ private struct MovieCatalogRow: View {
                 Text(film.catalogTitle).fontWeight(.medium).lineLimit(1)
                 Text(formatSummary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 Text(kindSummary).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                if let first = film.tags.first {
+                    Text(first.kind.rawValue + (film.tags.count > 1 ? " +\(film.tags.count - 1)" : ""))
+                        .font(.caption2.weight(.medium)).foregroundStyle(Color.accentColor).lineLimit(1)
+                }
             }
             Spacer(minLength: 4)
             MovieCatalogRevealButton(versions: film.versions, reveal: reveal)
@@ -1006,3 +1201,4 @@ private struct MovieCatalogRevealButton: View {
         }
     }
 }
+

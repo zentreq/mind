@@ -46,6 +46,13 @@ public enum CurationKind: String, Codable, CaseIterable, Identifiable {
     case fbwSpecial = "FBW · Prädikat besonders wertvoll"
     case registry = "National Film Registry"
     case criterion = "Criterion Collection"
+    case criterionCatalog = "Criterion · catalog listing"
+    case warnerArchive = "Warner Archive Collection"
+    case mastersOfCinema = "Masters of Cinema"
+    case arrowVideo = "Arrow Video"
+    case kinoClassics = "Kino Lorber Studio Classics"
+    case shoutSelect = "Shout Select"
+    case bfiFlipside = "BFI Flipside"
     case bfiCritics = "Sight & Sound · Critics’ poll"
     case bfiDirectors = "Sight & Sound · Directors’ poll"
     case academyWinner = "Academy Awards · Winner"
@@ -62,7 +69,13 @@ public enum CurationKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .fbw, .fbwSpecial: return "fbw-filmbewertung.com"
         case .registry: return "loc.gov"
-        case .criterion: return "criterion.com"
+        case .criterion, .criterionCatalog: return "criterion.com"
+        case .warnerArchive: return "warnerbros.com"
+        case .mastersOfCinema: return "eurekavideo.co.uk"
+        case .arrowVideo: return "arrowfilms.com"
+        case .kinoClassics: return "kinolorber.com"
+        case .shoutSelect: return "shoutfactory.com"
+        case .bfiFlipside: return "bfi.org.uk"
         case .bfiCritics, .bfiDirectors: return "bfi.org.uk"
         case .academyWinner, .academyNomination, .academyCinematography: return "oscars.org"
         case .cannesPalme, .cannesAward: return "festival-cannes.com"
@@ -76,7 +89,13 @@ public enum CurationKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .fbw, .fbwSpecial: address = "https://www.fbw-filmbewertung.com/"
         case .registry: address = "https://www.loc.gov/programs/national-film-preservation-board/film-registry/"
-        case .criterion: address = "https://www.criterion.com/shop/browse/list?popular=criterion"
+        case .criterion, .criterionCatalog: address = "https://www.criterion.com/shop/browse/list?popular=criterion"
+        case .warnerArchive: address = "https://www.warnerbros.com/collections/warner-archive"
+        case .mastersOfCinema: address = "https://eurekavideo.co.uk/"
+        case .arrowVideo: address = "https://www.arrowfilms.com/"
+        case .kinoClassics: address = "https://kinolorber.com/"
+        case .shoutSelect: address = "https://shoutfactory.com/"
+        case .bfiFlipside: address = "https://www.bfi.org.uk/"
         case .bfiCritics, .bfiDirectors: address = "https://www.bfi.org.uk/news/revealed-results-2022-sight-sound-greatest-films-all-time-poll"
         case .academyWinner, .academyNomination, .academyCinematography: address = "https://awardsdatabase.oscars.org/"
         case .cannesPalme, .cannesAward: address = "https://www.festival-cannes.com/en/retrospective/awards/"
@@ -89,6 +108,9 @@ public enum CurationKind: String, Codable, CaseIterable, Identifiable {
     public var evidenceGuidance: String {
         switch self {
         case .criterion: return "Confirm a Criterion Collection release (not just streaming or a film page). Record the edition and spine number if available. This does not identify your local file’s edition."
+        case .criterionCatalog: return "Confirm the film's Criterion catalog page. A listing is not proof of a numbered disc release."
+        case .warnerArchive, .mastersOfCinema, .arrowVideo, .kinoClassics, .shoutSelect, .bfiFlipside:
+            return "Confirm a release under the exact label; the local file's edition is unknown."
         case .bfiCritics, .bfiDirectors: return "Record poll year and position; distinguish the critics’ poll from the directors’ poll."
         case .academyWinner, .academyNomination, .academyCinematography: return "Record ceremony year, category, winner or nominee, and credited recipient if applicable."
         case .cannesPalme, .cannesAward, .veniceGoldenLion, .veniceAward, .berlinGoldenBear, .berlinAward: return "Record festival year and exact prize. Selection or competition entry alone is not an award."
@@ -105,6 +127,10 @@ public struct CurationTag: Codable, Equatable, Identifiable {
     public let reason: String
     public let url: String?
     public let recorded: Date
+    // Optional for compatibility with existing user-reviewed catalog entries.
+    public let provenance: String?
+    public let officialURL: String?
+    public var isAutomatic: Bool { provenance != nil }
     public init?(kind: CurationKind, reason: String, url: String?) {
         guard !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         if let domain = kind.officialDomain {
@@ -114,8 +140,17 @@ public struct CurationTag: Codable, Equatable, Identifiable {
         } else if let url, !url.isEmpty {
             guard let link = URL(string: url), link.scheme == "https", link.host != nil else { return nil }
         }
-        if kind == .criterion, let url, let link = URL(string: url), !link.path.hasPrefix("/films/") { return nil }
+        if (kind == .criterion || kind == .criterionCatalog), let url, let link = URL(string: url), !link.path.hasPrefix("/films/") { return nil }
         self.kind = kind; self.reason = reason; self.url = url; self.recorded = Date()
+        self.provenance = nil; self.officialURL = nil
+    }
+
+    /// Internal evidence factories use known source URLs, rather than passing
+    /// community data off as a user's primary-source confirmation.
+    init(automatic kind: CurationKind, reason: String, evidence: URL, official: URL?, provenance: String) {
+        self.kind = kind; self.reason = reason; self.url = evidence.absoluteString
+        self.recorded = Date(); self.provenance = provenance
+        self.officialURL = official?.absoluteString
     }
 }
 
@@ -203,6 +238,7 @@ public struct Film: Codable, Equatable, Identifiable {
     public var appleMetadata: AppleMovieMetadata?
     public var tmdbMetadata: TMDbMovieMetadata?
     public var metadataRevision: Int?
+    public var curationCheckpoint: AutomaticCurationCheckpoint?
     public var identitySource: String?
     public var kindOverride: MediaKind?
     public var kind: MediaKind { kindOverride ?? inferredKind }
@@ -245,7 +281,11 @@ public struct Film: Codable, Equatable, Identifiable {
         ratings.append(rating)
     }
     public mutating func accept(_ match: FilmMatch) {
-        if imdbID != match.imdbID { ratings.removeAll { $0.source == .imdb } }
+        if imdbID != match.imdbID {
+            ratings.removeAll { $0.source == .imdb }
+            tags.removeAll { $0.isAutomatic }
+            curationCheckpoint = nil
+        }
         if let matches = externalMatches, !matches.contains(where: { $0.imdbID == match.imdbID }) { externalMatches = nil }
         imdbID = match.imdbID
         identitySource = nil
@@ -541,3 +581,4 @@ public enum IMDbImport {
         }
     }
 }
+
