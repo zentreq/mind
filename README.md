@@ -2,6 +2,11 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.8.4 — Packaging license recovery
+
+- Verify that LICENSE and NOTICE can be obtained before compiling. If a local checkout is missing either file, package its committed Git copy without changing the working tree; fail if the required legal text is unavailable or empty.
+- A missing tracked license file can also be restored with `git restore --source=HEAD -- LICENSE`.
+
 ## v0.8.3 — macOS compilation fix
 
 - Removed an out-of-scope detail-editor state reference from the catalog's media-kind filter. Filtering remains available while background jobs run.

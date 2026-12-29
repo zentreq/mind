@@ -7,6 +7,17 @@ if [[ "$(uname -s)" != Darwin ]]; then
 fi
 arch="${1:-arm64}"
 case "$arch" in arm64|x86_64) ;; *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; esac
+# Legal notices are required in every app bundle. Check before compiling;
+# a missing local checkout file can be recovered from the committed Git blob.
+for legal in LICENSE NOTICE; do
+  if [[ ! -s "$legal" ]]; then
+    if ! git cat-file -e "HEAD:$legal" 2>/dev/null; then
+      echo "Required license file $legal is missing. Restore it from the official MIND source checkout before building." >&2
+      exit 1
+    fi
+    echo "$legal is missing locally; packaging the committed copy from Git."
+  fi
+done
 swift build -c release --arch "$arch"
 bin="$(swift build -c release --arch "$arch" --show-bin-path)"
 mkdir -p dist
@@ -51,7 +62,17 @@ for size in 16 32 128 256 512; do
 done
 /usr/bin/iconutil -c icns "$iconset" -o "$app/Contents/Resources/MIND.icns"
 cp "$bin/MIND" "$app/Contents/MacOS/MIND"
-cp LICENSE NOTICE "$app/Contents/Resources/"
+for legal in LICENSE NOTICE; do
+  if [[ -s "$legal" ]]; then
+    cp "$legal" "$app/Contents/Resources/$legal"
+  else
+    git show "HEAD:$legal" > "$app/Contents/Resources/$legal"
+  fi
+  [[ -s "$app/Contents/Resources/$legal" ]] || {
+    echo "Required license file $legal is empty in the staged bundle." >&2
+    exit 1
+  }
+done
 bash scripts/bundle-vdf.sh "$arch" "$app"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -62,8 +83,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>MIND</string>
 <key>CFBundleIconFile</key><string>MIND.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.8.3</string>
-<key>CFBundleVersion</key><string>15</string>
+<key>CFBundleShortVersionString</key><string>0.8.4</string>
+<key>CFBundleVersion</key><string>16</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSRemovableVolumesUsageDescription</key><string>Inspect connected storage when you refresh the inventory.</string>
 <key>NSNetworkVolumesUsageDescription</key><string>Inspect mounted network shares when you refresh the inventory.</string>
