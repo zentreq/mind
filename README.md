@@ -2,6 +2,12 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.8.3 — macOS compilation fix
+
+- Removed an out-of-scope detail-editor state reference from the catalog's media-kind filter. Filtering remains available while background jobs run.
+- Isolated the async Apple catalog lookup helper to the main actor, where the matching pause state lives.
+- Existing indexes, ratings, curation tags and scan checkpoints are unchanged.
+
 ## v0.8.2 — Automatic collection, archive and cultural tags
 
 - **Automatic curation** is enabled by default for recognized movies and runs independently of indexing, matching and ratings. It backfills the existing index, checks newly identified movies, saves an identity-bound checkpoint even for zero results, and rechecks after 30 days. Pause or disable it; **Check curation** resumes, and **Refresh curation** rechecks existing matches without reindexing media. Only confirmed IMDb IDs are sent to public Wikidata in small, paced batches. Temporary service failures are retried; no file paths or media are sent.

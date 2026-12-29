@@ -323,6 +323,7 @@ struct MoviesView: View {
             var appleUnavailable = false
             var tmdbUnavailable = false
             var lastAppleRequest = Date.distantPast
+            @MainActor
             func appleSearch(_ title: String, _ year: Int?, _ id: String?, _ country: String) async -> AppleMovieMetadata? {
                 guard !stopLinks, !appleUnavailable else { return nil }
                 let delay = 3.2 - Date().timeIntervalSince(lastAppleRequest)
@@ -727,7 +728,7 @@ struct MoviesView: View {
                 Picker("Kind", selection: $kindFilter) {
                     Text("All media").tag(nil as MediaKind?)
                     ForEach(MediaKind.allCases) { Text($0.rawValue).tag(Optional($0)) }
-                }.disabled(editingLocked)
+                }
                 Picker("File type", selection: $formatFilter) {
                     Text("All file types").tag(nil as String?)
                     ForEach(formats, id: \.self) { Text($0).tag(Optional($0)) }
