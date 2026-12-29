@@ -2,6 +2,13 @@
 
 Native macOS storage and media inventory, built for local libraries spread across external drives and NAS shares.
 
+## v0.9.0 — Top Movies and compact ratings
+
+- A new **Top Movies** tab downloads the official IMDb non-commercial title and ratings datasets on first use and builds a compact local catalog of non-adult feature films with at least 1,000 votes. No IMDb datasets are bundled or redistributed. The default Top 1,000 uses at least 10,000 votes, with adjustable list sizes up to 10,000 and adjustable vote thresholds, all years, rolling 10/20/30 calendar-year windows and individual decades. Rankings use IMDb's dataset rating, then vote count, then title ID (not the IMDb Top 250 algorithm).
+- India-origin films (including co-productions) are excluded by default using Wikidata country-of-origin statements, not language or assumed voter nationality. This is an editable collection preference. Missing/ambiguous country data is excluded unless **Include unknown origin** is enabled. Country lookups are batched by IMDb ID and cached; the ranking advances only over the resolved prefix. Pause/resume retains the country cache, and Refresh data updates the ranking snapshot and retries unknown/old origin records.
+- Light-red rows indicate titles absent from the existing local index; exact IMDb IDs count as indexed even when a drive is offline. Unconfirmed title/year matches are marked for review. **Not indexed only** retains original ranks. Indexed files can be revealed in Finder. Rescanning and metadata matching update the status; no media is changed.
+- Public reception no longer embeds Letterboxd. The existing automatic curation job also imports explicitly dated Letterboxd and Tomatometer score statements from Wikidata when available, with provenance and a provider link. These snapshots are not live ratings and coverage is incomplete. Manual scores are preserved; an absent score can be entered using the existing provider link or a direct URL. No Letterboxd page scraping or API access is required.
+
 ## v0.8.4 — Packaging license recovery
 
 - Verify that LICENSE and NOTICE can be obtained before compiling. If a local checkout is missing either file, package its committed Git copy without changing the working tree; fail if the required legal text is unavailable or empty.
@@ -24,7 +31,7 @@ Native macOS storage and media inventory, built for local libraries spread acros
 
 - Index drives/folders and identify movies at the same time. Each job has its own progress and pause control. Matching picks up newly indexed movies and rechecks groups whose file versions changed. Checkpoints, identities and existing ratings survive updates.
 - **Enable IMDb ratings** once to review the personal-use terms and automatically download/cache just the official IMDb ratings dataset. Confirmed IMDb IDs (including previously matched movies) receive scores and vote counts; future matches use the same local cache. Refresh on app launch if older than 24 hours, or manually. No movie filenames or titles are sent to IMDb; the dataset is not bundled or distributed.
-- **Show live Letterboxd rating** enables the official [Letterboxd ratings widget](https://letterboxd.com/about/embed-our-ratings/) for the selected confirmed movie. The IMDb ID is sent to Letterboxd; scores are not scraped or cached by MIND. Rotten Tomatoes links remain available but numerical scores require authorized data or manual entry.
+- (Historical; superseded in v0.9.0.) **Show live Letterboxd rating** enabled the official [Letterboxd ratings widget](https://letterboxd.com/about/embed-our-ratings/) for the selected confirmed movie. The IMDb ID is sent to Letterboxd; scores are not scraped or cached by MIND. Rotten Tomatoes links remain available but numerical scores require authorized data or manual entry.
 - Database links and Finder reveal remain usable while jobs are running; catalog edits/import/reset wait until they are paused.
 
 ## v0.8.0 — Apple-first automatic movie metadata
@@ -155,4 +162,5 @@ The CLI integration exposes existing VDF matching modes, but full desktop VDF fe
 MIND is free and open-source software under [AGPL-3.0-or-later](LICENSE).
 See [NOTICE](NOTICE) for upstream attribution and third-party data terms.
 The packaged app includes the unmodified VDF v4.2.0 CLI and its corresponding source; its source and releases also remain available from the upstream project.
+
 

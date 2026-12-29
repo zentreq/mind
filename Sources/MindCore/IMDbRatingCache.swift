@@ -41,6 +41,11 @@ public struct IMDbRatingIndex: Sendable {
         return UInt64(id.dropFirst(2))
     }
 
+    public func summary(for id: String) -> (rating: Double, votes: Int)? {
+        guard let key = Self.key(id), let score = scores[key] else { return nil }
+        return (Double(score.tenths) / 10, Int(score.votes))
+    }
+
     public func rating(for id: String) -> FilmRating? {
         guard let key = Self.key(id), let score = scores[key] else { return nil }
         return FilmRating(source: .imdb, value: Double(score.tenths) / 10, votes: Int(score.votes),
@@ -125,3 +130,4 @@ public enum IMDbRatingCache {
         return parsed
     }
 }
+

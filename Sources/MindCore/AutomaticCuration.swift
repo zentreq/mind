@@ -15,7 +15,7 @@ public struct AutomaticCurationCheckpoint: Codable, Equatable, Sendable {
 }
 
 public enum AutomaticCuration {
-    public static let revision = 1
+    public static let revision = 2
     public static let batchSize = 12
 
     public static func eligible(_ film: Film) -> Bool {
@@ -178,3 +178,4 @@ public struct WarnerArchiveIndex: Sendable {
     }
     #endif
 }
+

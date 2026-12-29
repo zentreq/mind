@@ -322,6 +322,7 @@ public enum MovieIdentity {
 }
 
 public struct MovieLibrary: Codable, Equatable {
+    public static let didSaveNotification = Notification.Name("MIND.MovieLibrary.didSave")
     public var films: [Film] = []
     public var indexJob: MovieIndexJob?
     public init() {}
@@ -380,6 +381,7 @@ public struct MovieLibrary: Codable, Equatable {
     public func save(to url: URL = defaultURL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(self).write(to: url, options: .atomic)
+        if url == Self.defaultURL { NotificationCenter.default.post(name: Self.didSaveNotification, object: nil) }
     }
 }
 
@@ -517,6 +519,9 @@ public enum IMDbImport {
     static func lines(at url: URL, body: (String) throws -> Void) throws {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
+        try lines(from: handle, body: body)
+    }
+    static func lines(from handle: FileHandle, body: (String) throws -> Void) throws {
         var tail = Data()
         while let chunk = try handle.read(upToCount: 65536), !chunk.isEmpty {
             tail.append(chunk)
@@ -581,4 +586,5 @@ public enum IMDbImport {
         }
     }
 }
+
 

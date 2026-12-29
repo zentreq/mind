@@ -9,6 +9,7 @@ struct MINDApp: App {
             TabView {
                 InventoryView().tabItem { Label("Storage", systemImage: "externaldrive") }
                 MoviesView().tabItem { Label("Movies", systemImage: "film") }
+                TopMoviesView().tabItem { Label("Top Movies", systemImage: "star") }
                 DuplicatesView().tabItem { Label("Duplicates", systemImage: "square.on.square") }
             }
         }
@@ -310,3 +311,4 @@ struct InventoryView: View {
         }
     }
 }
+

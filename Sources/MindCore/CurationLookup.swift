@@ -17,11 +17,16 @@ public struct CurationSuggestion: Equatable, Identifiable {
     }
 }
 
+public struct CurationBatchResult {
+    public let suggestions: [String: [CurationSuggestion]]
+    public let reception: [String: [FilmRating]]
+}
+
 public enum CurationLookup {
     private struct ResultSet: Decodable {
         struct Results: Decodable { let bindings: [Row] }
         struct Term: Decodable { let value: String }
-        struct Row: Decodable { let film: Term; let kind: Term?; let value: Term?; let imdb: Term? }
+        struct Row: Decodable { let film: Term; let kind: Term?; let value: Term?; let imdb: Term?; let date: Term?; let slug: Term? }
         let results: Results
     }
 
@@ -62,7 +67,7 @@ public enum CurationLookup {
         PREFIX pq: <http://www.wikidata.org/prop/qualifier/>
         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
         PREFIX wikibase: <http://wikiba.se/ontology#>
-        SELECT DISTINCT ?imdb ?film ?kind ?value WHERE {
+        SELECT DISTINCT ?imdb ?film ?kind ?value ?date ?slug WHERE {
           VALUES ?imdb { \(ids) }
           ?film wdt:P345 ?imdb .
           OPTIONAL {
@@ -84,6 +89,18 @@ public enum CurationLookup {
               BIND("fbwScore" AS ?kind)
             }
             UNION { ?film wdt:P12684 ?value . BIND("fbwID" AS ?kind) }
+            UNION {
+              ?film p:P444 ?review ; wdt:P6127 ?slug .
+              ?review ps:P444 ?value ; pq:P447 wd:Q18709181 ; pq:P585 ?date .
+              FILTER NOT EXISTS { ?review wikibase:rank wikibase:DeprecatedRank }
+              BIND("letterboxdScore" AS ?kind)
+            }
+            UNION {
+              ?film p:P444 ?review ; wdt:P1258 ?slug .
+              ?review ps:P444 ?value ; pq:P447 wd:Q105584 ; pq:P585 ?date ; pq:P459 wd:Q108403393 .
+              FILTER NOT EXISTS { ?review wikibase:rank wikibase:DeprecatedRank }
+              BIND("rtCriticsScore" AS ?kind)
+            }
           }
         }
         LIMIT \(100 * imdbIDs.count + 1)
@@ -116,7 +133,16 @@ public enum CurationLookup {
         return try parseBatch(data, ids: imdbIDs)
     }
 
+    public static func lookupBatch(imdbIDs: [String]) async throws -> CurationBatchResult {
+        let data = try await fetch(request(for: imdbIDs))
+        return try parseBatchDetails(data, ids: imdbIDs)
+    }
+
     public static func parseBatch(_ data: Data, ids: [String]) throws -> [String: [CurationSuggestion]] {
+        try parseBatchDetails(data, ids: ids).suggestions
+    }
+
+    public static func parseBatchDetails(_ data: Data, ids: [String]) throws -> CurationBatchResult {
         let rows = try JSONDecoder().decode(ResultSet.self, from: data).results.bindings
         let expected = Set(ids)
         guard rows.count <= 100 * expected.count,
@@ -125,13 +151,63 @@ public enum CurationLookup {
         }
         let grouped = Dictionary(grouping: rows, by: { $0.imdb!.value })
         var result: [String: [CurationSuggestion]] = [:]
+        var reception: [String: [FilmRating]] = [:]
         for id in expected {
             let filmRows = grouped[id] ?? []
-            // Ambiguous identities are not automatically tagged.
             if Set(filmRows.map { $0.film.value }).count > 1 { result[id] = []; continue }
             result[id] = try parseRows(filmRows)
+            reception[id] = parseReception(filmRows)
         }
-        return result
+        return CurationBatchResult(suggestions: result, reception: reception)
+    }
+
+    private static func parseReception(_ rows: [ResultSet.Row]) -> [FilmRating] {
+        let dateFormat = ISO8601DateFormatter()
+        var values: [RatingSource: [FilmRating]] = [:]
+        for row in rows {
+            guard let text = row.value?.value.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let stamp = row.date?.value, let recorded = dateFormat.date(from: stamp), recorded <= Date(),
+                  let slug = row.slug?.value else { continue }
+            let source: RatingSource
+            let url: String
+            let number: String
+            switch row.kind?.value {
+            case "letterboxdScore":
+                guard text.hasSuffix("/5"), slug.range(of: #"^[a-zA-Z0-9_-]+$"#, options: .regularExpression) != nil else { continue }
+                source = .letterboxd
+                url = "https://letterboxd.com/film/" + slug + "/"
+                number = String(text.dropLast(2))
+            case "rtCriticsScore":
+                guard text.hasSuffix("%"), slug.range(of: #"^m/[a-zA-Z0-9_-]+$"#, options: .regularExpression) != nil else { continue }
+                source = .rtCritics
+                url = "https://www.rottentomatoes.com/" + slug
+                number = String(text.dropLast())
+            default: continue
+            }
+            guard let score = Double(number.trimmingCharacters(in: .whitespaces)),
+                  let rating = FilmRating(source: source, value: score, url: url,
+                    provenance: "Wikidata · dated score snapshot", recorded: recorded) else { continue }
+            values[source, default: []].append(rating)
+        }
+        // Never conflate community ratings and critics' ratings or choose between conflicting same-date values.
+        return RatingSource.allCases.compactMap { source in
+            guard let ratings = values[source], let latest = ratings.map(\.recorded).max() else { return nil }
+            let current = ratings.filter { $0.recorded == latest }
+            guard Set(current.map(\.value)).count == 1, Set(current.map(\.url)).count == 1 else { return nil }
+            return current.first
+        }
+    }
+
+    @discardableResult
+    public static func applyReception(_ ratings: [FilmRating], to film: inout Film) -> Int {
+        var count = 0
+        for rating in ratings where rating.source != .imdb {
+            if let prior = film.ratings.first(where: { $0.source == rating.source }),
+               (!prior.provenance.hasPrefix("Wikidata ·") || prior.recorded >= rating.recorded) { continue }
+            film.setRating(rating)
+            count += 1
+        }
+        return count
     }
 
     public static func parse(_ data: Data) throws -> [CurationSuggestion] {
@@ -198,4 +274,5 @@ public enum CurationLookup {
         return found
     }
 }
+
 

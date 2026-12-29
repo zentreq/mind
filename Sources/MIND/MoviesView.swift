@@ -551,14 +551,15 @@ struct MoviesView: View {
                 let ids = Array(pending.prefix(AutomaticCuration.batchSize))
                 curationStatus = "Checking collections and distinctions · \(curationDone.formatted()) / \(total.formatted())"
                 do {
-                    let result = try await CurationLookup.lookup(imdbIDs: ids)
+                    let result = try await CurationLookup.lookupBatch(imdbIDs: ids)
                     var next = library
                     for index in next.films.indices {
-                        guard let id = next.films[index].imdbID, let suggestions = result[id], AutomaticCuration.eligible(next.films[index]) else { continue }
+                        guard let id = next.films[index].imdbID, let suggestions = result.suggestions[id], AutomaticCuration.eligible(next.films[index]) else { continue }
                         // Prefer the actual archive inventory over community data.
                         if let archiveIndex, let tag = archiveIndex.tag(for: next.films[index]),
                            AutomaticCuration.add(tag, to: &next.films[index]) { newTags += 1 }
                         newTags += AutomaticCuration.apply(imdbID: id, suggestions: suggestions, to: &next.films[index])
+                        CurationLookup.applyReception(result.reception[id] ?? [], to: &next.films[index])
                     }
                     guard persist(next) else { throw MovieError.invalid("Could not save curation checkpoint.") }
                     consecutiveErrors = 0
@@ -921,8 +922,8 @@ struct FilmEditor: View {
         guard film.imdbID != nil else { return "Identify movie first" }
         switch kind {
         case .imdb: return imdbCacheLoaded ? "No score in dataset" : "IMDb cache not loaded"
-        case .letterboxd: return "Live widget below"
-        case .rtCritics, .rtAudience: return "Score not imported"
+        case .letterboxd: return "No score available"
+        case .rtCritics, .rtAudience: return "No score available"
         }
     }
 
@@ -957,14 +958,14 @@ struct FilmEditor: View {
                 }.disabled(editingLocked)
                 HStack {
                     TextField("Score / \(Int(source.maximum))", text: $score).frame(width: 130)
-                    TextField("Direct HTTPS movie page", text: $ratingURL)
+                    TextField(providerLink(source) == nil ? "Direct HTTPS movie page" : "Movie page (optional)", text: $ratingURL)
                     Button("Add score") {
                         guard let value = Double(score.replacingOccurrences(of: ",", with: ".")),
-                              let rating = FilmRating(source: source, value: value, url: ratingURL) else { notice = "Enter a score within the source's range and a link on its official domain."; return }
+                              let rating = FilmRating(source: source, value: value, url: ratingURL.isEmpty ? (providerLink(source)?.absoluteString ?? "") : ratingURL) else { notice = "Enter a score within the source's range and a link on its official domain."; return }
                         var next = film; next.setRating(rating); save(next); score = ""; ratingURL = ""; notice = ""
                     }.disabled(source == .imdb)
                 }.disabled(editingLocked)
-                Text("IMDb uses its official local ratings dataset. Rotten Tomatoes scores require an authorized data source; Letterboxd’s live widget is separate from locally stored scores.")
+                Text("IMDb uses its official local dataset. Letterboxd and Tomatometer use dated Wikidata scores when available; other scores may be entered manually.")
                     .font(.caption).foregroundStyle(.secondary)
             }.padding(5)
         }
@@ -1097,9 +1098,6 @@ struct FilmEditor: View {
                 }
                 MediaLinkSuggestions(film: film, editingLocked: editingLocked, save: save)
                 reception
-                if let id = film.imdbID, MovieIdentity.validIMDbID(id) {
-                    LiveLetterboxdRating(imdbID: id)
-                }
                 curationDetail
                 if !notice.isEmpty { Text(notice).foregroundStyle(.orange).font(.callout) }
                 GroupBox("File versions — unverified") {
@@ -1202,4 +1200,5 @@ private struct MovieCatalogRevealButton: View {
         }
     }
 }
+
 
